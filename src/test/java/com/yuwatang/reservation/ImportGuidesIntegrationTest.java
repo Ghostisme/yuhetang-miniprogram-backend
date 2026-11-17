@@ -29,7 +29,7 @@ import static com.yuwatang.reservation.Data.*;
 @AutoConfigureMockMvc @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class ImportGuidesIntegrationTest {
     @Autowired MockMvc mvc;@Autowired Data data;@Autowired AuthService auth;@Autowired ScheduledAnnotationBeanPostProcessor scheduler;
-    static final List<String> KINDS=List.of("members","therapists","stores","services","dianping-customers","dianping-orders");
+    static final List<String> KINDS=List.of("members","therapists","stores","services","store-services","dianping-customers","dianping-orders");
     @BeforeAll void noOutbound(){scheduler.destroy();}
     String token(String id){return auth.token(id,"ADMIN",integer(data.one("SELECT token_version FROM app_user WHERE id=?",id),"tokenVersion",0));}
     byte[] download(String kind)throws Exception{

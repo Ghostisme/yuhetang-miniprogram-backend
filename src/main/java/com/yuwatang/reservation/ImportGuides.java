@@ -23,7 +23,10 @@ class ImportGuides {
 
     @GetMapping("/{kind}/example") @Permit("imports:write")
     ResponseEntity<byte[]> example(HttpServletRequest request,@PathVariable String kind)throws IOException{
-        AdminService.hq(auth.admin(request));Guide guide=describe(kind);
+        AdminService.hq(auth.admin(request));return exampleFile(kind);
+    }
+    ResponseEntity<byte[]> exampleFile(String kind)throws IOException{
+        Guide guide=describe(kind);
         var headers=guide.fields().stream().map(Field::key).toList();
         var rows=guide.rows().stream().map(row->headers.stream().map(key->(Object)row.getOrDefault(key,"")).toList()).toList();
         byte[] data=files.workbook("example.xlsx",headers,rows).getBody();
@@ -83,7 +86,7 @@ class ImportGuides {
                 f("hours","展示营业时间",false,"10:00–22:00","最多 300 个字符，仅为展示文案；实际可预约时段另在门店预约规则维护。"),
                 f("image","封面图片地址",false,"/uploads/replace-with-your-image.jpg","使用实际上传后的图片路径或 HTTPS 图片地址，最多 300 个字符。"));
                 notes.add("已有门店的同名列会更新，请勿用示例覆盖正式门店。新门店默认关闭在线预约；导入后补全本店项目、规则和人员，再决定开放。");}
-            case "services"->{title="养护品项资料";fields=List.of(
+            case "services","store-services"->{boolean branch=kind.equals("store-services");title=branch?"门店品项资料":"总部品牌养护品项资料";fields=new ArrayList<>(List.of(
                 f("id","品牌品项 ID",true,"example-service-a","1～64 位字母、数字、横线或下划线；相同 ID 会更新草稿品项。"),
                 f("name","项目名称",true,"示例肩颈养护","1～60 个字符。"),
                 f("subtitle","副标题",false,"舒缓日常紧绷","展示短句，可留空。"),
@@ -91,8 +94,13 @@ class ImportGuides {
                 f("duration","展示时长",false,"60分钟","客户侧展示的时长文案。"),
                 f("image","图片地址",false,"/uploads/replace-with-your-image.jpg","填写实际上传后的图片路径或 HTTPS 图片地址。"),
                 f("description","项目介绍",false,"示例介绍，请替换为审核后的正式项目说明。","最多 3000 个字符。"),
-                f("enabled","上架状态",false,"false","支持 true/false、1/0、是/否；留空为 true。未确认的项目建议填 false。"));
-                notes.add("本模板保存总部品牌品项草稿，需在“品牌与内容”核对并发布。它不会批量改写各店独立品项与价格；各店数据需分别维护。");}
+                f("enabled","上架状态",false,"false","支持 true/false、1/0、是/否；留空为 true。未确认的项目建议填 false。")));
+                if(branch){
+                    fields.set(0,f("id","门店品项 ID",true,"example-service-a","同一门店按 ID 新增或更新；不同门店可以使用同一 ID。更新已有项目请沿用其 ID，不能用新 ID 覆盖同名项目。"));
+                    fields.add(f("storeId","所属门店 ID",false,"example-store","选择“按表格指定门店”时每行必填；批量导入到页面选定门店时留空。旧八列模板也能用于选定门店导入。"));
+                    notes.add("总部可选择一家或多家门店批量导入同一份资料，也可按每行 storeId 分店导入。门店账号仅可导入本店，需要门店项目维护权限。预检不写数据，确认后直接保存到门店，无需发布总部草稿。");
+                    notes.add("按门店＋品项 ID 增量匹配；只更新表格中的展示字段及上下架状态，已有价格、步骤及其他扩展资料保留。任一行有错误或预检后资料发生变化，整批不保存。不改变门店独立或继承管理方式。");
+                }else notes.add("本模板保存总部品牌品项草稿，需在“品牌与内容”核对并发布。门店独立品项请选择“门店品项资料”导入。");}
             case "dianping-customers"->{title="大众点评客户";fields=List.of(
                 f("externalShopId","点评门店编号",true,"example-dp-shop","填写在大众点评接入配置中已映射到本店的外部门店编号，不是本系统 storeId。"),
                 f("externalCustomerId","点评客户编号",false,"example-dp-customer","可留空；有原始编号时按文本保留。"),
@@ -116,7 +124,7 @@ class ImportGuides {
                 notes.add("先完成点评门店与商品映射。导入订单不直接占用预约名额；在“预约管理 → 大众点评订单”核对并转预约后，才进入接待链路。");}
             default->throw error(404,"导入类型不存在。");
         }
-        List<String> expected=kind.startsWith("dianping-")?DianpingService.headers(DianpingService.kind(kind.substring(9))):FilesApi.HEADERS.get(kind);
+        List<String> expected=kind.equals("store-services")?StoreServiceImports.TEMPLATE_HEADERS:kind.startsWith("dianping-")?DianpingService.headers(DianpingService.kind(kind.substring(9))):FilesApi.HEADERS.get(kind);
         if(!fields.stream().map(Field::key).toList().equals(expected))throw new IllegalStateException("Import guide headers do not match importer: "+kind);
         Map<String,String> first=new LinkedHashMap<>();for(var field:fields)first.put(field.key(),field.example());
         List<Map<String,String>> rows=new ArrayList<>();rows.add(first);
