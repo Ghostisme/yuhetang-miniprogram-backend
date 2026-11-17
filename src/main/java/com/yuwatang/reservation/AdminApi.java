@@ -35,6 +35,7 @@ class AdminApi {
     @GetMapping("/permissions") @Permit("roles:read")List<Map<String,Object>> permissions(){return RbacPolicy.catalog(d);}
     @PutMapping("/roles") @Permit("roles:write")Map<String,Object> role(HttpServletRequest r,@RequestBody Map<String,Object> in){service.saveRole(auth.admin(r),in);return Map.of("saved",true);}
     @GetMapping("/customers") @Permit("customers:read")Map<String,Object> customers(HttpServletRequest r,@RequestParam Map<String,String> filters){return service.customers(auth.admin(r),filters);}
+    @PostMapping("/customers") @Permit("customers:write")Map<String,Object> createCustomer(HttpServletRequest r,@RequestBody Map<String,Object> in){return service.createCustomer(auth.admin(r),in);}
     @GetMapping("/customers/{id}/phone") @Permit("appointments:phone")Map<String,Object> customerPhone(HttpServletRequest r,@PathVariable String id){return new CustomerDirectory(d).phone(auth.admin(r),id);}
     @PutMapping("/customers/{id}") @Permit("customers:write")Map<String,Object> customer(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){service.saveCustomer(auth.admin(r),id,in);return Map.of("saved",true);}
     @PostMapping("/customers/shared-lookup") @Permit("customers:shared")Map<String,Object> lookup(HttpServletRequest r,@RequestBody Map<String,Object> in){return service.lookup(auth.admin(r),text(in,"phone",11,11));}

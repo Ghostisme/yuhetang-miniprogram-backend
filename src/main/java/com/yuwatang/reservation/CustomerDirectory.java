@@ -10,14 +10,16 @@ final class CustomerDirectory {
     static final String DIRECTORY="""
         SELECT cp.id,cp.name,cp.phone,cp.member_verified,cp.member_grade,cp.shared_note,cp.created_at,cp.original_store_id,
                sc.store_id,sc.private_note,sc.source,FALSE registration_only,
-               ac.registered_name,ac.first_login_at,ac.last_login_at,ac.phone_verified_at
+               ac.registered_name,ac.first_login_at,ac.last_login_at,ac.phone_verified_at,
+               cp.external_id,cc.phone_status,cc.contact_note,cp.id customer_number
         FROM customer_profile cp LEFT JOIN store_customer sc ON sc.customer_profile_id=cp.id
+        LEFT JOIN customer_contact cc ON cc.customer_profile_id=cp.id
         LEFT JOIN (SELECT customer_profile_id,MAX(display_name) registered_name,MIN(first_login_at) first_login_at,
                    MAX(last_login_at) last_login_at,MAX(phone_verified_at) phone_verified_at
                    FROM customer_account GROUP BY customer_profile_id) ac ON ac.customer_profile_id=cp.id
         UNION ALL
         SELECT a.identity_id,a.display_name,'',FALSE,'','',a.first_login_at,NULL,NULL,'','MINIPROGRAM',TRUE,
-               a.display_name,a.first_login_at,a.last_login_at,NULL
+               a.display_name,a.first_login_at,a.last_login_at,NULL,NULL,'UNKNOWN','',NULL
         FROM customer_account a WHERE a.customer_profile_id IS NULL
         """;
     Map<String,Object> list(String store,Map<String,String> filters){
@@ -26,10 +28,17 @@ final class CustomerDirectory {
         String search=filters.getOrDefault("search","").trim();
         if(search.length()>80)throw error(400,"搜索内容过长。");
         if(!search.isBlank()){
-            where.append(" AND (c.name LIKE ? OR c.registered_name LIKE ? OR c.phone LIKE ?)");
+            where.append(" AND (c.name LIKE ? OR c.registered_name LIKE ? OR c.phone LIKE ? OR c.id=? OR c.external_id=? OR EXISTS(SELECT 1 FROM member_wallet mw WHERE mw.customer_profile_id=c.id AND mw.external_account=?"+(store.isBlank()?"":" AND mw.store_id=?")+") OR EXISTS(SELECT 1 FROM ku52_member_card kc WHERE kc.customer_profile_id=c.id AND kc.card_number=?"+(store.isBlank()?"":" AND kc.store_id=?")+"))");
             for(int i=0;i<3;i++)args.add("%"+search.replace("%","").replace("_","").replace("\\","")+"%");
+            args.add(search);args.add(search);args.add(search);if(!store.isBlank())args.add(store);
+            args.add(search);if(!store.isBlank())args.add(store);
         }
         String member=filters.getOrDefault("member","");
+        String contact=filters.getOrDefault("phoneStatus","");
+        if(!contact.isBlank()){
+            if(!CustomerRecords.PHONE_STATES.contains(contact))throw error(400,"联系电话筛选条件不正确。");
+            where.append(" AND (CASE WHEN c.phone IS NOT NULL AND c.phone<>'' THEN 'PROVIDED' ELSE COALESCE(c.phone_status,'UNKNOWN') END)=?");args.add(contact);
+        }
         if(!member.isBlank()){
             if(!Set.of("MEMBER","NON_MEMBER").contains(member))throw error(400,"会员筛选条件不正确。");
             where.append(" AND c.member_verified=?");args.add(member.equals("MEMBER"));
@@ -52,7 +61,10 @@ final class CustomerDirectory {
             var channels=new LinkedHashSet<>(sources.getOrDefault(str(row,"id"),new LinkedHashSet<>()));
             if(CustomerProfiles.SOURCES.contains(str(row,"source")))channels.add(str(row,"source"));
             if(!str(row,"firstLoginAt").isBlank())channels.add("MINIPROGRAM");
-            row.put("sources",List.copyOf(channels));row.put("phone",BookingService.mask(str(row,"phone")));
+            String rawPhone=str(row,"phone");
+            row.put("phoneStatus",rawPhone.isBlank()?(str(row,"phoneStatus").isBlank()?"UNKNOWN":str(row,"phoneStatus")):"PROVIDED");
+            row.put("contactNote",str(row,"contactNote"));
+            row.put("sources",List.copyOf(channels));row.put("phone",CustomerRecords.mask(rawPhone));
             row.put("phoneVerified",!str(row,"phoneVerifiedAt").isBlank());
             row.put("memberStatus",bool(row,"memberVerified")?"MEMBER":"NON_MEMBER");
             row.put("memberStoreName",bool(row,"memberVerified")?storeNames.getOrDefault(str(row,"originalStoreId"),""):"");
@@ -62,23 +74,37 @@ final class CustomerDirectory {
     static int page(String input){try{int page=Integer.parseInt(input);if(page<1||page>100000)throw new NumberFormatException();return page;}catch(NumberFormatException e){throw error(400,"分页参数不正确。");}}
     void save(Admin a,String id,Map<String,Object> in){
         String store=text(in,"storeId",0,64);a.store(store);var previous=d.one("SELECT * FROM customer_profile WHERE id=?",id);
-        new BookingLocks(d).acquire("phone:"+str(previous,"phone"));
+        String lockedPhone=str(previous,"phone");
+        new BookingLocks(d).acquire("customer-profile:"+id,"phone:"+lockedPhone,"phone:"+str(in,"phone"));
         previous=d.one("SELECT * FROM customer_profile WHERE id=?",id);
+        if(!lockedPhone.equals(str(previous,"phone")))throw error(409,"联系电话已由其他操作修改，请刷新档案后再保存。");
+        boolean contactEdit=in.containsKey("phone")||in.containsKey("phoneStatus")||in.containsKey("contactNote");
+        if(contactEdit&&(!a.hq()||!a.permissions().contains("customers:master")))throw error(403,"联系电话须由总部核实维护。");
         if(!store.isBlank()){
             d.one("SELECT * FROM store_customer WHERE customer_profile_id=? AND store_id=?",id,store);
             d.update("UPDATE store_customer SET private_note=? WHERE customer_profile_id=? AND store_id=?",text(in,"privateNote",0,1000),id,store);
         }else if(!a.hq()||!a.permissions().contains("customers:master"))throw error(403,"只有总部可维护未关联门店的客户档案。");
         if(a.hq()&&a.permissions().contains("customers:master")){
+            if(contactEdit){
+                String phone=in.containsKey("phone")?text(in,"phone",0,20):str(previous,"phone");
+                var contact=d.rows("SELECT phone_status,contact_note FROM customer_contact WHERE customer_profile_id=?",id);
+                String oldStatus=contact.isEmpty()?"":str(contact.get(0),"phoneStatus"),oldNote=contact.isEmpty()?"":str(contact.get(0),"contactNote");
+                String status=CustomerRecords.state(phone,in.containsKey("phoneStatus")?text(in,"phoneStatus",0,16):oldStatus);
+                new CustomerRecords(d).contact(id,phone,status,in.containsKey("contactNote")?text(in,"contactNote",0,300):oldNote);
+            }
             String name=in.containsKey("name")?CustomerProfiles.customerName(in):str(d.one("SELECT name FROM customer_profile WHERE id=?",id),"name");
             String home=in.containsKey("originalStoreId")?text(in,"originalStoreId",0,64):str(previous,"originalStoreId");
             if(!home.isBlank())d.one("SELECT id FROM store WHERE id=?",home);
-            d.update("UPDATE customer_profile SET name=?,member_verified=?,member_grade=?,shared_note=?,original_store_id=? WHERE id=?",name,bool(in,"memberVerified"),bool(in,"memberVerified")?text(in,"memberGrade",0,60):"",text(in,"sharedNote",0,300),home.isBlank()?null:home,id);
+            boolean member=in.containsKey("memberVerified")?bool(in,"memberVerified"):bool(previous,"memberVerified");
+            String grade=member?(in.containsKey("memberGrade")?text(in,"memberGrade",0,60):str(previous,"memberGrade")):"";
+            String shared=in.containsKey("sharedNote")?text(in,"sharedNote",0,300):str(previous,"sharedNote");
+            d.update("UPDATE customer_profile SET name=?,member_verified=?,member_grade=?,shared_note=?,original_store_id=? WHERE id=?",name,member,grade,shared,home.isBlank()?null:home,id);
         }
-        d.audit(a,store.isBlank()?null:store,"customer.update",id,"更新客户称呼、会员标签与门店私有跟进；来源由系统记录");
+        d.audit(a,store.isBlank()?null:store,"customer.update",id,"更新客户称呼、会员标签与门店私有跟进；联系资料核实="+contactEdit+"；来源由系统记录");
     }
     Map<String,Object> phone(Admin a,String id){
         var profile=d.one("SELECT phone FROM customer_profile WHERE id=?",id);
         if(!a.hq())d.one("SELECT store_id FROM store_customer WHERE customer_profile_id=? AND store_id=?",id,a.storeId());
-        d.audit(a,a.hq()?null:a.storeId(),"customer.phone",id,"查看客户完整授权/联系手机号");return Map.of("phone",profile.get("phone"));
+        d.audit(a,a.hq()?null:a.storeId(),"customer.phone",id,"查看客户完整授权/联系手机号");return Map.of("phone",str(profile,"phone"));
     }
 }

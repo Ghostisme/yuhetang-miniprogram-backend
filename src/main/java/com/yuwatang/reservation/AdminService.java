@@ -114,5 +114,6 @@ class AdminService {
     Map<String,Object> customers(Admin a,String requested,int page){return customers(a,Map.of("storeId",requested,"page",String.valueOf(page)));}
     Map<String,Object> customers(Admin a,Map<String,String> filters){return new CustomerDirectory(d).list(scope(a,filters.get("storeId")),filters);}
     @Transactional public void saveCustomer(Admin a,String id,Map<String,Object> in){new CustomerDirectory(d).save(a,id,in);}
+    @Transactional public Map<String,Object> createCustomer(Admin a,Map<String,Object> in){return new CustomerRecords(d).create(a,in);}
     Map<String,Object> lookup(Admin a,String phone){a.require("customers:shared");if(!"true".equals(str(d.one("SELECT setting_value FROM app_setting WHERE setting_key='sharedLookupEnabled'"),"settingValue")))throw error(403,"总部尚未开启品牌基础档案共享。");if(!phone.matches("1[3-9]\\d{9}"))throw error(400,"只支持完整手机号精确检索，不支持模糊搜索。");d.audit(a,a.storeId(),"customer.shared-lookup",BookingService.mask(phone),"精确查询白名单基础字段");var list=d.rows("SELECT name,member_verified,member_grade,original_store_id,shared_note FROM customer_profile WHERE phone=?",phone);return Map.of("found",!list.isEmpty(),"profile",list.isEmpty()?Map.of():list.get(0));}
 }

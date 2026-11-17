@@ -70,6 +70,7 @@ class CustomerProfiles {
         return tx.execute(status->bind(identity,number,name,hash));
     }
     Map<String,Object> bind(String identity,String phone,String name,String hash){
+        if(!CustomerRecords.validPhone(phone))throw error(400,"未取得有效的授权联系电话，请重新授权。");
         new BookingLocks(d).acquire("customer-account:"+identity,"phone:"+phone);
         var account=d.one("SELECT * FROM customer_account WHERE identity_id=?",identity);
         var profiles=d.rows("SELECT * FROM customer_profile WHERE phone=?",phone);String pid;
