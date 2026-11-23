@@ -90,7 +90,7 @@ public class CatalogService {
                 for(String key:List.of("id","name","enabled","storeId"))profile.put(key,t.get(key));
                 profile.put("storeName",str(t,"storeName"));
                 return profile;
-            }).filter(t->!publicOnly||bool(t,"showOnClient")).toList();
+            }).filter(t->!bool(t,"deleted")).filter(t->!publicOnly||bool(t,"showOnClient")).toList();
     }
     void guard(String... resources){locks.acquire(resources);}
     void guard(Collection<String> resources){locks.acquire(resources);}

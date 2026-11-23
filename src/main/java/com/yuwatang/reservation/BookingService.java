@@ -36,6 +36,7 @@ public class BookingService {
         var matches=d.rows("SELECT * FROM therapist WHERE id=? AND store_id=? AND enabled=TRUE",id,store);
         if(matches.isEmpty())throw error(400,"该调理师不属于当前门店或已停用，请重新选择本店调理师。");
         var t=matches.get(0);var p=d.object(t.get("profileJson"));
+        if(bool(p,"deleted"))throw error(400,"该调理师已删除，请重新选择本店调理师。");
         if(intent&&(!bool(p,"showOnClient")||bool(p,"resting")))throw error(400,"该调理师暂不接收意向，请选择门店安排。");
         if(!d.strings(p.get("serviceIds")).contains(service))throw error(400,"该调理师不在所选项目资料范围内。");
         return str(t,"name");

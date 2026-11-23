@@ -90,6 +90,7 @@ class AdminService {
         if(!tid.isEmpty()){
             var previous=d.one("SELECT * FROM therapist WHERE id=? FOR UPDATE",tid);
             previousStore=str(previous,"storeId");if(!observed.equals(previousStore))throw error(409,"Store changed; refresh before retrying.");a.store(previousStore);
+            if(bool(d.object(previous.get("profileJson")),"deleted"))throw error(409,"该调理师已删除，请刷新列表后操作。");
             String original=text(in,"originalStoreId",0,64);
             if(!original.isEmpty()&&!original.equals(previousStore))throw error(409,"调理师所属门店已被调整，请刷新后重新编辑。");
             if(!store.equals(previousStore)){
@@ -101,12 +102,27 @@ class AdminService {
             }
         }
         String name=text(in,"name",1,60);Map<String,Object> p=new LinkedHashMap<>(in);
-        for(String field:List.of("id","name","storeId","storeName","originalStoreId"))p.remove(field);
+        for(String field:List.of("id","name","storeId","storeName","originalStoreId","deleted","deletedAt","deletedBy"))p.remove(field);
         safeImages(p);for(String s:d.strings(p.get("serviceIds")))if(catalog.storeServices(store,false).stream().noneMatch(v->s.equals(str(v,"id"))))throw error(400,"调理师项目范围须属于本门店项目。");
         if(tid.isEmpty()){tid=id();d.update("INSERT INTO therapist VALUES(?,?,?,?,?)",tid,store,name,d.stringify(p),bool(in,"enabled"));}
         else d.update("UPDATE therapist SET store_id=?,name=?,profile_json=?,enabled=? WHERE id=?",store,name,d.stringify(p),bool(in,"enabled"),tid);
         boolean transferred=!previousStore.isEmpty()&&!store.equals(previousStore);
         d.audit(a,store,transferred?"therapist.transfer":"therapist.save",tid,transferred?"所属门店："+str(catalog.store(previousStore),"name")+" → "+str(target,"name")+"；原预约保留原门店":"维护本店人员资料");
+    }
+    @Transactional public void deleteTherapist(Admin a,String tid){
+        String observed=str(d.one("SELECT store_id FROM therapist WHERE id=?",tid),"storeId");a.store(observed);
+        catalog.guard("store:"+observed);
+        var previous=d.one("SELECT * FROM therapist WHERE id=? FOR UPDATE",tid);
+        String store=str(previous,"storeId");a.store(store);
+        if(!observed.equals(store))throw error(409,"调理师所属门店已被调整，请刷新后重试。");
+        var profile=d.object(previous.get("profileJson"));
+        if(bool(profile,"deleted"))return;
+        int active=d.count("SELECT COUNT(*) FROM appointment WHERE (therapist_intent_id=? OR assigned_therapist_id=?) AND status IN ('PENDING','CONFIRMED','ARRIVED')",tid,tid);
+        if(active>0)throw error(409,"该调理师还有"+active+"笔未结束预约（客户意向或实际分配），请先处理相关预约，再删除资料。");
+        // Keep the record so historical appointments retain the assigned teacher's name.
+        profile.put("deleted",true);profile.put("deletedAt",now());profile.put("deletedBy",a.id());profile.put("showOnClient",false);
+        d.update("UPDATE therapist SET enabled=FALSE,profile_json=? WHERE id=?",d.stringify(profile),tid);
+        d.audit(a,store,"therapist.delete",tid,"删除调理师："+str(previous,"name")+"；保留历史预约记录");
     }
     Map<String,Object> content(Admin a){if(!a.hq())return catalog.site();var row=d.one("SELECT * FROM site_config WHERE id='brand'");var draft=d.object(row.get("draftJson"));draft.put("version",row.get("revision"));return draft;}
     @Transactional public Map<String,Object> saveContent(Admin a,Map<String,Object> input,boolean publish){hq(a);catalog.invalidateSite();var row=d.one("SELECT * FROM site_config WHERE id='brand' FOR UPDATE");int revision=integer(row,"revision",0);if(integer(input,"version",-1)!=revision)throw error(409,"内容已被其他人修改，请刷新后再保存。");Map<String,Object> source=publish&&!a.permissions().contains("content:write")?d.object(row.get("draftJson")):input;Map<String,Object> site=new LinkedHashMap<>();for(String k:List.of("brandName","brandEnglish","tagline","theme","hero","brandStory","contact","sections","services","products","galleryGroups","customerServiceEnabled"))site.put(k,source.get(k));text(site,"brandName",1,30);text(site,"brandStory",0,10000);if(!Set.of("sage","sand","ink").contains(str(site,"theme")))throw error(400,"请选择预置配色。");if(!(site.get("hero") instanceof Map<?,?>))throw error(400,"请完善首页封面。");Set<String> ids=new HashSet<>();for(var s:catalog.collection(site,"services")){String id=text(s,"id",1,64);if(!ids.add(id))throw error(400,"项目编号重复。");text(s,"name",1,60);text(s,"description",0,3000);}if(publish&&ids.isEmpty())throw error(400,"发布前请至少配置一个服务项目。");safeImages(site);site.put("assetLibrary",d.object(row.get("publishedJson")).getOrDefault("assetLibrary",List.of()));site.put("version",revision+1);site.put("stores",catalog.site().get("stores"));if(publish)d.update("UPDATE site_config SET revision=revision+1,published_json=?,draft_json=? WHERE id='brand'",d.stringify(site),d.stringify(site));else d.update("UPDATE site_config SET revision=revision+1,draft_json=? WHERE id='brand'",d.stringify(site));d.audit(a,null,publish?"content.publish":"content.draft","brand","版本="+(revision+1));return site;}

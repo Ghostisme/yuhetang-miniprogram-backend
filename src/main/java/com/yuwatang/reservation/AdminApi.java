@@ -26,6 +26,7 @@ class AdminApi {
     @GetMapping("/stores/{id}/slots") @Permit("rules:write")List<Map<String,Object>> slotOverrides(HttpServletRequest r,@PathVariable String id){auth.admin(r).store(id);return catalog.slotOverrides(id);}
     @GetMapping("/therapists") @Permit("therapists:read")List<Map<String,Object>> therapists(HttpServletRequest r,@RequestParam(defaultValue="") String storeId){return service.therapists(auth.admin(r),storeId);}
     @PutMapping("/therapists") @Permit("therapists:write")Map<String,Object> therapist(HttpServletRequest r,@RequestBody Map<String,Object> in){service.saveTherapist(auth.admin(r),in);return Map.of("saved",true);}
+    @DeleteMapping("/therapists/{id}") @Permit("therapists:write")Map<String,Object> deleteTherapist(HttpServletRequest r,@PathVariable String id){service.deleteTherapist(auth.admin(r),id);return Map.of("deleted",true);}
     @GetMapping("/content") @Permit("content:read")Map<String,Object> content(HttpServletRequest r){return service.content(auth.admin(r));}
     @PutMapping("/content/draft") @Permit("content:write")Map<String,Object> draft(HttpServletRequest r,@RequestBody Map<String,Object> in){return service.saveContent(auth.admin(r),in,false);}
     @PutMapping("/content/publish") @Permit("content:publish")Map<String,Object> publish(HttpServletRequest r,@RequestBody Map<String,Object> in){return service.saveContent(auth.admin(r),in,true);}
