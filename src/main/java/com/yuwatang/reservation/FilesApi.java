@@ -83,7 +83,10 @@ class FilesApi {
                     if(bool(d.object(existing.get(0).get("profileJson")),"deleted"))throw error(400,"该调理师资料编号已删除，请移除该行；如需重新建档，请使用新的资料编号。");
                 }
                 text(row,"grade",0,80);text(row,"specialty",0,500);
-                var serviceIds=Arrays.asList(text(row,"serviceIds",1,1000).split(","));for(String s:serviceIds)catalog.service(s.trim());
+                var serviceIds=Arrays.asList(text(row,"serviceIds",1,1000).split(",",-1));
+                var available=catalog.storeServices(sid,false).stream().map(s->str(s,"id")).collect(java.util.stream.Collectors.toSet());
+                var seenServices=new HashSet<String>();
+                for(String serviceId:serviceIds){String s=serviceId.trim();if(s.isBlank()||!available.contains(s))throw error(400,"调理师项目范围须属于本门店项目。");if(!seenServices.add(s))throw error(400,"调理师项目编号不能重复。");}
                 for(String k:List.of("enabled","showOnClient","resting"))flag(row,k,!k.equals("resting"));
                 if(!unique.add(id))throw error(400,"调理师资料编号重复");
             }

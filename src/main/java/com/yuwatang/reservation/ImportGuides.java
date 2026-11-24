@@ -72,7 +72,7 @@ class ImportGuides {
                 f("storeId","所属门店 ID",true,"example-store","填写已存在门店的 ID。"),
                 f("grade","等级",false,"高级调理师","最多 80 个字符。"),
                 f("specialty","擅长介绍",false,"肩颈养护、日常放松","最多 500 个字符。"),
-                f("serviceIds","可接待品项 ID",true,"example-service-a,example-service-b","填写当前品牌已发布的项目 ID；多个 ID 用英文逗号分隔，不填项目名称。请先导入品项并发布。"),
+                f("serviceIds","可接待品项 ID",true,"example-service-a,example-service-b","填写该老师所属门店的项目 ID；支持门店独立项目及本店继承的品牌项目。多个 ID 用英文逗号分隔，不填项目名称。请先维护门店项目。"),
                 f("enabled","启用",false,"true","支持 true/false、1/0、是/否；留空为 true。"),
                 f("showOnClient","客户侧展示",false,"true","支持 true/false、1/0、是/否；留空为 true。"),
                 f("resting","休息中",false,"false","支持 true/false、1/0、是/否；留空为 false。"));
