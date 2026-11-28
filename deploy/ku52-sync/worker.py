@@ -5,7 +5,7 @@ the private config/browser session; logs contain counts and states only.
 """
 from __future__ import annotations
 import argparse
-from time import monotonic
+from time import monotonic, time
 import asyncio
 from contextlib import suppress
 from datetime import datetime, timezone, timedelta
@@ -13,8 +13,7 @@ from decimal import Decimal, InvalidOperation
 import json
 import os
 from pathlib import Path
-import tempfile
-from types import SimpleNamespace
+import re
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
@@ -23,6 +22,14 @@ CN = timezone(timedelta(hours=8))
 
 
 class SnapshotError(RuntimeError):
+    pass
+
+
+class NeedsLogin(RuntimeError):
+    pass
+
+
+class AccessStopped(RuntimeError):
     pass
 
 
@@ -121,60 +128,143 @@ def api(config, endpoint, body):
         raise SnapshotError('SYNC_API_HTTP_' + str(exc.code)) from None
 
 
-async def collect(config, phone):
-    from playwright.async_api import async_playwright
-    from ku52_export import Collector, NeedsLogin
-    from ku52_data import Store
-    state = Path(config['state'])
-    if not state.is_file():
-        raise NeedsLogin('Browser session unavailable')
-    with tempfile.TemporaryDirectory(prefix='yuhetang-ku52-') as temporary:
-        # A fresh private checkpoint prevents a previous poll from being reused.
-        db = Store(Path(temporary) / 'snapshot.sqlite3')
-        collector = Collector(SimpleNamespace(delay_min=1.1, delay_max=1.8), db)
+class MemberQuery:
+    """The same read-only GETs used by the counter's top-level 会员查询.
+
+    One API context/connection pool per batch; no browser, page navigation,
+    repeated search, unused card categories, recharge history or SQLite copy.
+    The allowlist intentionally cannot call any of the source's write APIs.
+    """
+    BASE = 'https://www.ku52.cn'
+    PATHS = {
+        'find': ('/app.php/member-api/member/find', {'mobile'}),
+        'profile': ('/app.php/member-api/member/info', {'id'}),
+        'summary': ('/app.php/member-api/member/sum', {'id'}),
+        'cards': ('/app.php/member-api/card', {'member_id', 'type'}),
+        'orders': ('/app.php/member-api/member/order', {'id'}),
+    }
+
+    def __init__(self, config):
+        self.config, self.context, self.playwright = config, None, None
+        self.token, self.last_request = '', 0.0
+
+    async def __aenter__(self):
+        from playwright.async_api import async_playwright
+        state = Path(self.config['state'])
+        if not state.is_file():
+            raise NeedsLogin('SOURCE_SESSION_MISSING')
+        saved = json.loads(state.read_text(encoding='utf-8-sig'))
+        # Never load another site's credentials into the source request context.
+        cookies = [cookie for cookie in saved.get('cookies', [])
+                   if cookie.get('domain', '').lstrip('.') in ('ku52.cn', 'www.ku52.cn')]
+        tokens = {cookie.get('value', '') for cookie in cookies
+                  if cookie.get('name') == 'employee-token'
+                  and (cookie.get('expires', -1) == -1 or cookie.get('expires', 0) > time())}
+        if len(tokens) != 1:
+            raise NeedsLogin('SOURCE_SESSION_EXPIRED')
+        self.token = tokens.pop()
+        if not self.token or len(self.token) > 4096 or any(ord(char) < 33 or ord(char) > 126 for char in self.token):
+            raise NeedsLogin('SOURCE_SESSION_INVALID')
+        self.playwright = await async_playwright().start()
         try:
-            async with async_playwright() as playwright:
-                browser = await playwright.chromium.launch(headless=True)
-                try:
-                    collector.context = await browser.new_context(storage_state=str(state), locale='zh-CN',
-                        timezone_id='Asia/Shanghai', viewport={'width': 1920, 'height': 1080})
-                    page = await collector.context.new_page()
-                    await collector.goto(page, 'https://www.ku52.cn/v3/index.html')
-                    await page.frame_locator('iframe[title="Ks"]').get_by_text('会员查询', exact=True).click(timeout=30000)
-                    await page.get_by_placeholder('手机号', exact=True).fill(phone)
-                    result = await collector.capture(page, {'find': '/app.php/member-api/member/find'},
-                        lambda: page.get_by_text('搜索', exact=True).click(timeout=15000))
-                    found, _, error = result['find']
-                    if error:
-                        raise error
-                    if not isinstance(found, list) or len(found) > 10:
-                        raise SnapshotError('SOURCE_MEMBER_COUNT_INVALID')
-                    sources = []
-                    seen = set()
-                    for match in found:
-                        shop, member = str(match['user_id']), str(match['id'])
-                        if not shop.isdecimal() or not member.isdecimal():
-                            raise SnapshotError('SOURCE_MEMBER_ID_INVALID')
-                        if (shop, member) in seen:
-                            continue
-                        seen.add((shop, member))
-                        # Search rows may mask the phone. The member info response
-                        # must still contain the exact verified phone in snapshot().
-                        # Reuse normal, read-only UI navigation, never submit a balance change.
-                        await collector.counter_details({'shop_id': shop, 'id': member,
-                            'list_json': json.dumps({'手机': phone}, ensure_ascii=False)})
-                        payload = {key: db.get_payload(shop, member, key) for key in
-                                   ('counter_profile', 'card_summary', 'cards_储值卡', 'orders')}
-                        if any(value is None for value in payload.values()):
-                            raise SnapshotError('SOURCE_PARTIAL_RESPONSE')
-                        sources.append(dict(memberId=member, profile=payload['counter_profile'],
-                            summary=payload['card_summary'], cards=payload['cards_储值卡'], orders=payload['orders']))
-                    return snapshot(phone, sources, config['stores'])
-                finally:
-                    # Never overwrite a session owned by the separate full-member import.
-                    await browser.close()
+            self.context = await self.playwright.request.new_context(
+                storage_state={'cookies': cookies, 'origins': []}, timeout=20000,
+                extra_http_headers={'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest',
+                                    'Referer': self.BASE + '/v3/index.html'})
+            return self
+        except BaseException:
+            await self.playwright.stop()
+            self.playwright = None
+            raise
+
+    async def __aexit__(self, *args):
+        try:
+            if self.context:
+                await self.context.dispose()
         finally:
-            db.conn.close()
+            if self.playwright:
+                await self.playwright.stop()
+            self.context, self.playwright, self.token = None, None, ''
+
+    async def request(self, kind, params):
+        if kind not in self.PATHS or set(params) != self.PATHS[kind][1]:
+            raise SnapshotError('SOURCE_ENDPOINT_NOT_ALLOWED')
+        path = self.PATHS[kind][0]
+        if kind == 'cards' and str(params['type']) != '10':
+            raise SnapshotError('SOURCE_CARD_TYPE_NOT_ALLOWED')
+        # Sequential, lightly paced requests: do not trade speed for a source burst.
+        await asyncio.sleep(max(0, self.last_request + 0.2 - monotonic()))
+        self.last_request = monotonic()
+        response = await self.context.get(self.BASE + path, params={**params, 'employee-token': self.token},
+                                          max_redirects=0)
+        try:
+            if response.status == 401:
+                raise NeedsLogin('SOURCE_LOGIN_REQUIRED')
+            if response.status in (403, 429, 503):
+                raise AccessStopped('SOURCE_ACCESS_STOPPED')
+            if 300 <= response.status < 400:
+                if '/login' in response.headers.get('location', '').lower():
+                    raise NeedsLogin('SOURCE_LOGIN_REQUIRED')
+                raise AccessStopped('SOURCE_REDIRECT_BLOCKED')
+            if response.status != 200:
+                raise SnapshotError('SOURCE_HTTP_ERROR')
+            body = await response.body()
+            if len(body) > 8_000_000:
+                raise SnapshotError('SOURCE_RESPONSE_TOO_LARGE')
+            try:
+                payload = json.loads(body)
+            except (ValueError, UnicodeError):
+                if b'login' in body[:20000].lower():
+                    raise NeedsLogin('SOURCE_LOGIN_REQUIRED') from None
+                raise SnapshotError('SOURCE_RESPONSE_INVALID') from None
+            if not isinstance(payload, dict):
+                raise SnapshotError('SOURCE_RESPONSE_INVALID')
+            if payload.get('status') is not True:
+                if payload.get('data') == 'INVALID_TOKEN':
+                    raise NeedsLogin('SOURCE_LOGIN_REQUIRED')
+                if kind == 'find' and payload.get('status') is False and payload.get('data') == '无对应会员':
+                    return []
+                raise AccessStopped('SOURCE_QUERY_REJECTED')
+            if payload.get('api', path.removeprefix('/app.php')) != path.removeprefix('/app.php'):
+                raise SnapshotError('SOURCE_RESPONSE_ENDPOINT_MISMATCH')
+            return payload.get('data')
+        finally:
+            await response.dispose()
+
+    async def collect(self, phone):
+        if not re.fullmatch(r'\+?[0-9]{5,20}', phone):
+            raise SnapshotError('SOURCE_PHONE_INVALID')
+        found = await self.request('find', {'mobile': phone})
+        if not isinstance(found, list) or len(found) > 10:
+            raise SnapshotError('SOURCE_MEMBER_COUNT_INVALID')
+        sources, seen = [], set()
+        for match in found:
+            if not isinstance(match, dict):
+                raise SnapshotError('SOURCE_MEMBER_ID_INVALID')
+            shop, member = str(match.get('user_id', '')), str(match.get('id', ''))
+            if not re.fullmatch(r'[0-9]{1,32}', shop) or not re.fullmatch(r'[0-9]{1,32}', member):
+                raise SnapshotError('SOURCE_MEMBER_ID_INVALID')
+            if member in seen:
+                continue
+            seen.add(member)
+            profile = await self.request('profile', {'id': member})
+            # Never trust a masked search row or collect a different member's cards.
+            if not isinstance(profile, dict) or str(profile.get('id')) != member or str(profile.get('mobile', '')).strip() != phone:
+                raise SnapshotError('SOURCE_IDENTITY_MISMATCH')
+            summary = await self.request('summary', {'id': member})
+            if not isinstance(summary, dict) or type(summary.get('store_card_count')) is not int or not 0 <= summary['store_card_count'] <= 200:
+                raise SnapshotError('SOURCE_CARDS_INCOMPLETE')
+            cards = await self.request('cards', {'member_id': member, 'type': '10'}) if summary['store_card_count'] else []
+            orders = await self.request('orders', {'id': member})
+            sources.append(dict(memberId=member, profile=profile, summary=summary, cards=cards, orders=orders))
+        return snapshot(phone, sources, self.config['stores'])
+
+
+async def collect(config, phone, query=None):
+    if query is not None:
+        return await query.collect(phone)
+    async with MemberQuery(config) as own_query:
+        return await own_query.collect(phone)
 
 
 def load_config(path):
@@ -187,40 +277,45 @@ def load_config(path):
 
 
 async def run(config, max_jobs, max_run_seconds=600):
-    from ku52_export import NeedsLogin, AccessStopped
+    from contextlib import AsyncExitStack
     completed = 0
     deadline = monotonic() + max_run_seconds
-    for _ in range(max_jobs):
-        if monotonic() >= deadline:
-            print('BATCH_PAUSED jobs=' + str(completed) + '; remaining jobs continue automatically', flush=True)
-            break
-        job = api(config, 'claim', {}).get('job')
-        if not job:
-            print('IDLE' if not completed else 'DONE jobs=' + str(completed), flush=True)
-            break
-        result = {key: job[key] for key in ('customerProfileId', 'leaseToken')}
-        try:
-            data = await asyncio.wait_for(collect(config, str(job['phone'])), timeout=720)
-        except NeedsLogin:
-            data = {'state': 'LOGIN_REQUIRED'}
-        except AccessStopped:
-            data = {'state': 'ERROR'}
-        except Exception as exc:
-            # Exception text can contain source URLs, names and browser cookies.
-            print('COLLECT_FAILED type=' + type(exc).__name__, flush=True)
-            data = {'state': 'ERROR'}
-        result.update(data)
-        try:
-            outcome = api(config, 'complete', result)
-        except Exception:
-            if data['state'] == 'READY':
-                with suppress(Exception):
-                    api(config, 'complete', {**{key: job[key] for key in ('customerProfileId', 'leaseToken')}, 'state': 'ERROR'})
-            raise
-        completed += 1
-        print('SYNC state=' + outcome['state'] + ' cards=' + str(outcome.get('cards', 0)) + ' orders=' + str(outcome.get('orders', 0)), flush=True)
-        if data['state'] in ('LOGIN_REQUIRED', 'ERROR'):
-            break
+    async with AsyncExitStack() as stack:
+        query = None
+        for _ in range(max_jobs):
+            if monotonic() >= deadline:
+                print('BATCH_PAUSED jobs=' + str(completed) + '; remaining jobs continue automatically', flush=True)
+                break
+            job = api(config, 'claim', {}).get('job')
+            if not job:
+                print('IDLE' if not completed else 'DONE jobs=' + str(completed), flush=True)
+                break
+            result = {key: job[key] for key in ('customerProfileId', 'leaseToken')}
+            started = monotonic()
+            try:
+                if query is None:
+                    query = await stack.enter_async_context(MemberQuery(config))
+                data = await asyncio.wait_for(collect(config, str(job['phone']), query), timeout=120)
+            except NeedsLogin:
+                data = {'state': 'LOGIN_REQUIRED'}
+            except AccessStopped:
+                data = {'state': 'ERROR'}
+            except Exception as exc:
+                # Exception text can contain source URLs, names and browser cookies.
+                print('COLLECT_FAILED type=' + type(exc).__name__, flush=True)
+                data = {'state': 'ERROR'}
+            result.update(data)
+            try:
+                outcome = api(config, 'complete', result)
+            except Exception:
+                if data['state'] == 'READY':
+                    with suppress(Exception):
+                        api(config, 'complete', {**{key: job[key] for key in ('customerProfileId', 'leaseToken')}, 'state': 'ERROR'})
+                raise
+            completed += 1
+            print('SYNC state=' + outcome['state'] + ' cards=' + str(outcome.get('cards', 0)) + ' orders=' + str(outcome.get('orders', 0)) + ' duration_ms=' + str(round((monotonic() - started) * 1000)) + ' mode=MEMBER_QUERY', flush=True)
+            if data['state'] in ('LOGIN_REQUIRED', 'ERROR'):
+                break
     print('BATCH_DONE jobs=' + str(completed), flush=True)
 
 

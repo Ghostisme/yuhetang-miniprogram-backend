@@ -2,8 +2,9 @@
 Description=Process the daily YU Health member sync queue and automatic retries
 
 [Timer]
-OnBootSec=60
-OnUnitInactiveSec=60
+OnBootSec=10
+OnUnitInactiveSec=5
+AccuracySec=1
 Unit=yuhetang-ku52-sync.service
 
 [Install]

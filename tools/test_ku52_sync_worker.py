@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 import threading
+import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import unittest
 from unittest.mock import patch, AsyncMock
@@ -107,17 +108,152 @@ class SnapshotTests(unittest.TestCase):
                 W.api({'api': origin, 'token': 'x' * 48}, 'claim', {})
 
     def test_expired_source_login_only_marks_failure_preserving_previous_snapshot(self):
-        class NeedsLogin(Exception): pass
-        class AccessStopped(Exception): pass
         requests = []
         def fake_api(config, endpoint, body):
             requests.append((endpoint, body))
             return {'job': {'customerProfileId': 'test-customer', 'leaseToken': 'lease', 'phone': PHONE}} if endpoint == 'claim' else {'state': body['state']}
-        with patch.dict(sys.modules, {'ku52_export': SimpleNamespace(NeedsLogin=NeedsLogin, AccessStopped=AccessStopped)}), \
-             patch.object(W, 'api', side_effect=fake_api), patch.object(W, 'collect', new=AsyncMock(side_effect=NeedsLogin())):
+        query = AsyncMock()
+        with patch.object(W, 'MemberQuery', return_value=query), \
+             patch.object(W, 'api', side_effect=fake_api), patch.object(W, 'collect', new=AsyncMock(side_effect=W.NeedsLogin())):
             asyncio.run(W.run({}, 2))
         self.assertEqual(len(requests), 2)
         self.assertEqual(requests[1], ('complete', {'customerProfileId': 'test-customer', 'leaseToken': 'lease', 'state': 'LOGIN_REQUIRED'}))
+
+    def test_batch_budget_defers_remaining_jobs_without_claiming_them(self):
+        requests = []
+        def fake_api(config, endpoint, body):
+            requests.append(endpoint)
+            return {'job': {'customerProfileId': 'test-customer', 'leaseToken': 'lease', 'phone': PHONE}} if endpoint == 'claim' else {'state': 'READY'}
+        with patch.object(W, 'MemberQuery', return_value=AsyncMock()), \
+             patch.object(W, 'api', side_effect=fake_api), patch.object(W, 'collect', new=AsyncMock(return_value={'state': 'READY'})), \
+             patch.object(W, 'monotonic', side_effect=[0, 1, 1, 2, 601]):
+            asyncio.run(W.run({}, 10, 600))
+        self.assertEqual(requests, ['claim', 'complete'])
+
+
+class FastMemberQueryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_top_member_query_endpoints_no_browser_or_unused_reads(self):
+        item = source()
+        query = W.MemberQuery({'stores': STORES})
+        data = {'find': [{'id': '10', 'user_id': '1'}, {'id': '10', 'user_id': '1'}],
+                'profile': item['profile'], 'summary': item['summary'], 'cards': item['cards'], 'orders': item['orders']}
+        query.request = AsyncMock(side_effect=lambda kind, params: deepcopy(data[kind]))
+        result = await query.collect(PHONE)
+        self.assertEqual(result['sourceTotalFen'], 7551)
+        calls = [(call.args[0], call.args[1]) for call in query.request.call_args_list]
+        self.assertEqual(calls, [('find', {'mobile': PHONE}), ('profile', {'id': '10'}),
+            ('summary', {'id': '10'}), ('cards', {'member_id': '10', 'type': '10'}), ('orders', {'id': '10'})])
+        self.assertFalse(result['historyComplete'])
+
+    async def test_identity_mismatch_stops_before_card_or_order_reads(self):
+        query = W.MemberQuery({'stores': STORES})
+        query.request = AsyncMock(side_effect=[[{'id': '10', 'user_id': '1'}], {'id': '11', 'mobile': PHONE}])
+        with self.assertRaisesRegex(W.SnapshotError, 'IDENTITY_MISMATCH'):
+            await query.collect(PHONE)
+        self.assertEqual(query.request.await_count, 2)
+
+    async def test_no_matches_returns_no_match_not_zero(self):
+        query = W.MemberQuery({'stores': STORES}); query.request = AsyncMock(return_value=[])
+        self.assertEqual(await query.collect(PHONE), {'state': 'NO_MATCH'})
+        self.assertEqual(query.request.await_count, 1)
+
+    async def test_zero_cards_still_reads_orders_and_verifies_profile_total(self):
+        query = W.MemberQuery({'stores': STORES})
+        data = [[{'id': '10', 'user_id': '1'}], {'id': '10', 'mobile': PHONE, 'money': '0.00'},
+                {'store_card_count': 0}, []]
+        query.request = AsyncMock(side_effect=data)
+        result = await query.collect(PHONE)
+        self.assertEqual(result['cards'], [])
+        self.assertEqual([call.args[0] for call in query.request.call_args_list], ['find', 'profile', 'summary', 'orders'])
+
+    async def test_corrupt_or_oversize_find_response_is_rejected(self):
+        for found in ({}, [{}], [{'id': 'bad', 'user_id': '1'}], [{}] * 11):
+            query = W.MemberQuery({'stores': STORES}); query.request = AsyncMock(return_value=found)
+            with self.subTest(found=found), self.assertRaises(W.SnapshotError):
+                await query.collect(PHONE)
+            self.assertEqual(query.request.await_count, 1)
+
+    async def test_invalid_card_count_never_becomes_zero(self):
+        for count in (None, '2', -1, 201, True):
+            query = W.MemberQuery({'stores': STORES})
+            query.request = AsyncMock(side_effect=[[{'id': '10', 'user_id': '1'}], source()['profile'], {'store_card_count': count}])
+            with self.subTest(count=count), self.assertRaisesRegex(W.SnapshotError, 'INCOMPLETE'):
+                await query.collect(PHONE)
+
+    async def test_allowlist_and_response_disposal_no_cross_origin_redirects(self):
+        query = W.MemberQuery({}); query.token = 'fixture-token'
+        response = SimpleNamespace(status=200, headers={}, body=AsyncMock(return_value=b'{"status":true,"data":[],"api":"/member-api/member/find"}'), dispose=AsyncMock())
+        query.context = SimpleNamespace(get=AsyncMock(return_value=response))
+        self.assertEqual(await query.request('find', {'mobile': PHONE}), [])
+        call = query.context.get.call_args
+        self.assertEqual(call.args, ('https://www.ku52.cn/app.php/member-api/member/find',))
+        self.assertEqual(call.kwargs['max_redirects'], 0)
+        self.assertEqual(call.kwargs['params'], {'mobile': PHONE, 'employee-token': 'fixture-token'})
+        response.dispose.assert_awaited_once()
+        for kind, params in [('write', {}), ('cards', {'member_id': '10', 'type': '20'}),
+                             ('find', {'mobile': PHONE, 'url': 'https://other.invalid'})]:
+            with self.subTest(kind=kind), self.assertRaises(W.SnapshotError):
+                await query.request(kind, params)
+        self.assertEqual(query.context.get.await_count, 1)
+
+    async def test_expired_login_limits_and_bad_response_never_publish_snapshot(self):
+        cases = [(401, {}, b'', W.NeedsLogin), (403, {}, b'', W.AccessStopped),
+                 (429, {}, b'', W.AccessStopped), (503, {}, b'', W.AccessStopped),
+                 (302, {'location': '/v2/login2.html'}, b'', W.NeedsLogin),
+                 (302, {'location': 'https://other.invalid'}, b'', W.AccessStopped),
+                 (200, {}, b'{"status":false,"data":"INVALID_TOKEN"}', W.NeedsLogin),
+                 (200, {}, b'<html>login</html>', W.NeedsLogin),
+                 (200, {}, b'{"status":true,"api":"/wrong","data":[]}', W.SnapshotError),
+                 (200, {}, b'{"status":false,"data":"unknown"}', W.AccessStopped),
+                 (200, {}, b'[]', W.SnapshotError)]
+        for status, headers, body, error in cases:
+            query = W.MemberQuery({}); query.token = 'fixture'
+            response = SimpleNamespace(status=status, headers=headers, body=AsyncMock(return_value=body), dispose=AsyncMock())
+            query.context = SimpleNamespace(get=AsyncMock(return_value=response))
+            with self.subTest(status=status,body=body), self.assertRaises(error):
+                await query.request('find', {'mobile': PHONE})
+            response.dispose.assert_awaited_once()
+
+    async def test_official_no_member_response_is_not_a_login_failure(self):
+        query = W.MemberQuery({}); query.token = 'fixture'
+        response = SimpleNamespace(status=200, headers={},
+            body=AsyncMock(return_value=json.dumps({'status': False, 'data': '无对应会员'}).encode()), dispose=AsyncMock())
+        query.context = SimpleNamespace(get=AsyncMock(return_value=response))
+        self.assertEqual(await query.request('find', {'mobile': PHONE}), [])
+
+    async def test_batch_reuses_one_context_and_idle_does_not_load_playwright(self):
+        jobs = [{'customerProfileId': 'a', 'leaseToken': 'a', 'phone': PHONE},
+                {'customerProfileId': 'b', 'leaseToken': 'b', 'phone': PHONE}, {}]
+        def fake_api(config, endpoint, body):
+            return {'job': jobs.pop(0)} if endpoint == 'claim' else {'state': body['state']}
+        context = AsyncMock(); context.__aenter__.return_value = context
+        with patch.object(W, 'MemberQuery', return_value=context) as constructor, \
+             patch.object(W, 'api', side_effect=fake_api), \
+             patch.object(W, 'collect', new=AsyncMock(return_value={'state': 'READY'})) as collect:
+            await W.run({}, 3)
+        constructor.assert_called_once();context.__aenter__.assert_awaited_once();context.__aexit__.assert_awaited_once()
+        self.assertTrue(all(call.args[2] is context for call in collect.call_args_list))
+        with patch.object(W, 'api', return_value={'job': {}}), patch.object(W, 'MemberQuery') as constructor:
+            await W.run({}, 3)
+        constructor.assert_not_called()
+
+    async def test_session_filters_other_sites_reuses_cookies_without_overwriting_file(self):
+        cookies = [{'name': 'employee-token', 'value': 'fixture-only', 'domain': '.ku52.cn', 'path': '/', 'expires': -1},
+                   {'name': 'secret', 'value': 'never-load', 'domain': '.other.invalid', 'path': '/'}]
+        context = SimpleNamespace(dispose=AsyncMock())
+        runtime = SimpleNamespace(request=SimpleNamespace(new_context=AsyncMock(return_value=context)), stop=AsyncMock())
+        starter = SimpleNamespace(start=AsyncMock(return_value=runtime))
+        module = SimpleNamespace(async_playwright=lambda: starter)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'state.json'; path.write_text(json.dumps({'cookies': cookies}),encoding='utf-8')
+            before = path.read_bytes()
+            with patch.dict(sys.modules, {'playwright.async_api': module}):
+                async with W.MemberQuery({'state': str(path)}) as query:
+                    self.assertIs(query.context, context)
+                self.assertEqual(path.read_bytes(), before)
+            loaded = runtime.request.new_context.call_args.kwargs['storage_state']
+            self.assertEqual(loaded['cookies'], cookies[:1]);self.assertEqual(loaded['origins'], [])
+        context.dispose.assert_awaited_once();runtime.stop.assert_awaited_once()
 
 
 if __name__ == '__main__':
