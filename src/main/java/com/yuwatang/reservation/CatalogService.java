@@ -96,7 +96,13 @@ public class CatalogService {
     void guard(Collection<String> resources){locks.acquire(resources);}
     void bookingLock(){d.one("SELECT * FROM app_setting WHERE setting_key='bookingLock' FOR UPDATE");}
     int used(String store,String date,String time,String excluding){return d.count("SELECT COALESCE(SUM(headcount),0) FROM appointment WHERE store_id=? AND booking_date=? AND start_time=? AND status IN ('PENDING','CONFIRMED','ARRIVED') AND id<>?",store,date,time,excluding==null?"":excluding);}
-    int capacity(String store,String date,String time,Map<String,Object> rules){if(d.strings(rules.get("closedDates")).contains(date))return 0;var override=d.rows("SELECT * FROM slot_override WHERE store_id=? AND booking_date=? AND start_time IN ('*',?) ORDER BY start_time",store,date,time);int cap=integer(rules,"capacity",4);for(var o:override){if(bool(o,"closed"))return 0;cap=integer(o,"capacity",cap);}return cap;}
+    int capacity(String store,String date,String time,Map<String,Object> rules){return capacity(date,time,rules,d.rows("SELECT * FROM slot_override WHERE store_id=? AND booking_date=? ORDER BY start_time",store,date));}
+    int capacity(String date,String time,Map<String,Object> rules,List<Map<String,Object>> overrides){
+        if(d.strings(rules.get("closedDates")).contains(date))return 0;
+        int cap=integer(rules,"capacity",4);
+        for(var o:overrides)if("*".equals(str(o,"startTime"))||time.equals(str(o,"startTime"))){if(bool(o,"closed"))return 0;cap=integer(o,"capacity",cap);}
+        return cap;
+    }
     LocalDate date(String value,Map<String,Object> rules){try{LocalDate date=LocalDate.parse(value);LocalDate today=LocalDate.now(ZONE);if(date.isBefore(today)||date.isAfter(today.plusDays(integer(rules,"advanceDays",7))))throw error(400,"请选择开放预约范围内的日期。");return date;}catch(java.time.format.DateTimeParseException e){throw error(400,"日期格式不正确。");}}
     void checkSlot(String store,String date,String time,int headcount,String excluding){var s=store(store);var profile=d.object(s.get("profileJson"));if(!bool(s,"enabled")||!bool(profile,"onlineBooking"))throw error(400,"该门店请电话咨询预约。");var r=rules(store);LocalDate day=date(date,r);LocalTime start;try{start=LocalTime.parse(time);}catch(Exception e){throw error(400,"请选择预约开始时间。");}LocalTime open=LocalTime.parse(str(r,"opens")),close=LocalTime.parse(str(r,"closes"));if(start.isBefore(open)||!start.isBefore(close)||Duration.between(open,start).toMinutes()%integer(r,"interval",15)!=0)throw error(400,"该开始时段未开放。");if(day.atTime(start).isBefore(LocalDateTime.now(ZONE).plusMinutes(integer(r,"minLeadMinutes",30))))throw error(400,"该时段已过预约截止时间，请选择其他时段。");if(headcount<1||headcount>integer(r,"maxHeadcount",4))throw error(400,"预约人数超出本店限制。");int remaining=capacity(store,date,time,r)-used(store,date,time,excluding);if(remaining<headcount)throw error(409,"该时段剩余名额不足，请重新选择。");}
     Map<String,Object> slots(String store,String day){return slots(store,day,null);}
@@ -112,29 +118,70 @@ public class CatalogService {
         // Integer minutes do not wrap to midnight when a final interval passes the closing time.
         for(int minute=open.toSecondOfDay()/60;minute<close.toSecondOfDay()/60;minute+=integer(r,"interval",15)){
             LocalTime time=LocalTime.ofSecondOfDay(minute*60L);String t=time.toString();
-            int used=occupied.getOrDefault(t,0),cap=integer(r,"capacity",4);
-            boolean closed=d.strings(r.get("closedDates")).contains(day);
-            for(var o:overrides)if("*".equals(str(o,"startTime"))||t.equals(str(o,"startTime"))){closed|=bool(o,"closed");cap=integer(o,"capacity",cap);}
-            if(closed)cap=0;
+            int used=occupied.getOrDefault(t,0),cap=capacity(day,t,r,overrides);
             slots.add(Map.of("time",t,"capacity",cap,"used",used,"remaining",Math.max(0,cap-used),"available",!date.atTime(time).isBefore(cutoff)&&cap>used&&bool(profile,"onlineBooking")&&bool(s,"enabled")));
         }
         return Map.of("date",day,"storeId",store,"slots",slots,"rules",r);
     }
     List<Map<String,Object>> slotOverrides(String store){store(store);return d.rows("SELECT booking_date,start_time,capacity,closed FROM slot_override WHERE store_id=? AND booking_date>=? ORDER BY booking_date,start_time",store,LocalDate.now(ZONE).toString());}
     @Transactional public Map<String,Object> saveRules(Admin a,String store,Map<String,Object> input){a.store(store);locks.acquire("store:"+store);Map<String,Object> r=new LinkedHashMap<>();try{LocalTime o=LocalTime.parse(text(input,"opens",5,5)),c=LocalTime.parse(text(input,"closes",5,5));if(!o.isBefore(c))throw error(400,"营业结束时间必须晚于开始时间。");r.put("opens",o.toString());r.put("closes",c.toString());}catch(java.time.format.DateTimeParseException e){throw error(400,"营业时间格式应为 HH:mm。");}int interval=integer(input,"interval",15);if(!Set.of(15,30,60).contains(interval))throw error(400,"间隔仅支持15、30、60分钟。");r.put("interval",interval);String[] keys={"capacity","advanceDays","minLeadMinutes","cancelHours","maxHeadcount","phoneOpenLimit","remindMinutes"};int[] defaults={4,7,30,2,4,3,15},mins={1,1,0,0,1,1,1},maxs={100,90,1440,72,20,20,1440};for(int i=0;i<keys.length;i++){int n=integer(input,keys[i],defaults[i]);if(n<mins[i]||n>maxs[i])throw error(400,"规则数值超出范围："+keys[i]);r.put(keys[i],n);}var dates=d.strings(input.get("closedDates"));for(String v:dates)try{LocalDate.parse(v);}catch(DateTimeException e){throw error(400,"休店日期格式应为 YYYY-MM-DD。");}r.put("closedDates",dates);
+        var existingRules=rules(store);
+        for(var o:slotOverrides(store)){
+            String day=str(o,"bookingDate"),time=str(o,"startTime");
+            if(dates.contains(day)&&!d.strings(existingRules.get("closedDates")).contains(day))throw error(409,day+" 已有临时安排，请先删除该日的临时安排，再设置整日休店。");
+            if(!time.equals("*")&&!validStartTime(time,r))throw error(409,day+" "+time+" 的临时安排不在新营业时段内，请先调整或删除该安排。");
+        }
         for(var b:d.rows("SELECT booking_date,start_time,SUM(headcount) used FROM appointment WHERE store_id=? AND booking_date>=? AND status IN ('PENDING','CONFIRMED','ARRIVED') GROUP BY booking_date,start_time",store,LocalDate.now(ZONE).toString())){LocalTime time=LocalTime.parse(str(b,"startTime")),open=LocalTime.parse(str(r,"opens")),close=LocalTime.parse(str(r,"closes"));if(dates.contains(str(b,"bookingDate"))||integer(b,"used",0)>capacity(store,str(b,"bookingDate"),str(b,"startTime"),r)||time.isBefore(open)||!time.isBefore(close)||Duration.between(open,time).toMinutes()%interval!=0)throw error(409,"新规则会影响已有预约，请先人工处理相关预约。");}
         d.update("UPDATE store SET rules_json=? WHERE id=?",d.stringify(r),store);d.audit(a,store,"rules.update",store,"更新时段规则");return r;
     }
+    boolean validStartTime(String time,Map<String,Object> rules){
+        try{LocalTime start=LocalTime.parse(time),open=LocalTime.parse(str(rules,"opens")),close=LocalTime.parse(str(rules,"closes"));return time.equals(start.toString())&&!start.isBefore(open)&&start.isBefore(close)&&Duration.between(open,start).toMinutes()%integer(rules,"interval",15)==0;}catch(DateTimeException e){return false;}
+    }
+    String scheduleDate(Map<String,Object> input,String key,boolean future){
+        String value=text(input,key,10,10);
+        try{LocalDate date=LocalDate.parse(value);if(!value.equals(date.toString()))throw new DateTimeException("date");if(future&&(date.isBefore(LocalDate.now(ZONE))||date.isAfter(LocalDate.now(ZONE).plusDays(366))))throw error(400,"请选择今天起一年内的安排日期。");}catch(DateTimeException e){throw error(400,"安排日期格式应为 YYYY-MM-DD。");}
+        return value;
+    }
+    Map<String,Object> expectedOverride(String store,String date,String time,Map<String,Object> body){
+        var rows=d.rows("SELECT booking_date,start_time,capacity,closed FROM slot_override WHERE store_id=? AND booking_date=? AND start_time=?",store,date,time);
+        if(rows.isEmpty())throw error(409,"该临时安排已被删除，请刷新后重试。");
+        var row=rows.get(0);
+        if(!body.containsKey("expectedCapacity")||!body.containsKey("expectedClosed")||integer(body,"expectedCapacity",-1)!=integer(row,"capacity",-2)||bool(body,"expectedClosed")!=bool(row,"closed"))throw error(409,"临时安排已被其他工作人员修改，请刷新后重试。");
+        return row;
+    }
+    void checkScheduleCapacity(String store,String date,Map<String,Object> rules,List<Map<String,Object>> overrides){
+        for(var b:d.rows("SELECT start_time,SUM(headcount) used FROM appointment WHERE store_id=? AND booking_date=? AND status IN ('PENDING','CONFIRMED','ARRIVED') GROUP BY start_time",store,date))
+            if(capacity(date,str(b,"startTime"),rules,overrides)<integer(b,"used",0))throw error(409,"调整后名额少于已有生效预约人数，请先人工处理相关预约，不能静默减少接待名额。");
+    }
     @Transactional public void slotOverride(Admin a,String store,Map<String,Object> body){
-        a.store(store);locks.acquire("store:"+store);var rules=rules(store);String date=text(body,"date",10,10);date(date,rules);String time=text(body,"time",1,5);
-        if(!time.equals("*")){
-            LocalTime start;try{start=LocalTime.parse(time);}catch(DateTimeException e){throw error(400,"开始时间应为 HH:mm，全天请填写 *。");}
-            LocalTime open=LocalTime.parse(str(rules,"opens")),close=LocalTime.parse(str(rules,"closes"));
-            if(!time.equals(start.toString())||start.isBefore(open)||!start.isBefore(close)||Duration.between(open,start).toMinutes()%integer(rules,"interval",15)!=0)throw error(400,"请选择本店已开放的开始时段，全天请填写 *。");
-        }
+        a.store(store);locks.acquire("store:"+store);var rules=rules(store);String date=scheduleDate(body,"date",true),time=text(body,"time",1,5);
+        if(!time.equals("*")&&!validStartTime(time,rules))throw error(400,"请选择本店营业时间内的有效开始时段。");
         int cap=integer(body,"capacity",integer(rules,"capacity",4));if(cap<0||cap>100)throw error(400,"名额范围为0至100。");boolean closed=bool(body,"closed");
-        List<Map<String,Object>> bookings=d.rows("SELECT start_time,SUM(headcount) used FROM appointment WHERE store_id=? AND booking_date=? AND status IN ('PENDING','CONFIRMED','ARRIVED') GROUP BY start_time",store,date);
-        for(var b:bookings)if(time.equals("*")||time.equals(str(b,"startTime")))if((closed?0:cap)<integer(b,"used",0))throw error(409,"已有生效预约占用名额，请先人工改约或取消，不能静默关闭。");
+        String originalDate=date,originalTime=time;boolean edit=body.containsKey("originalDate");
+        if(edit){originalDate=scheduleDate(body,"originalDate",false);originalTime=text(body,"originalTime",1,5);expectedOverride(store,originalDate,originalTime,body);}
+        var existing=d.rows("SELECT booking_date,start_time,capacity,closed FROM slot_override WHERE store_id=? AND booking_date=? ORDER BY start_time",store,date);
+        final String oldDate=originalDate,oldTime=originalTime;
+        var remaining=existing.stream().filter(o->!(date.equals(oldDate)&&str(o,"startTime").equals(oldTime))).toList();
+        boolean newKey=edit&&(!date.equals(originalDate)||!time.equals(originalTime));
+        if((newKey||(!edit&&bool(body,"createOnly")))&&existing.stream().anyMatch(o->time.equals(str(o,"startTime"))))throw error(409,"该日期和时段已有临时安排，请编辑已有记录，不要重复新增。");
+        if(d.strings(rules.get("closedDates")).contains(date))throw error(409,date+" 已设置整日休店，请先在预约规则中移除该休店日期，再设置临时安排。");
+        if(remaining.stream().anyMatch(o->time.equals("*")||"*".equals(str(o,"startTime"))))throw error(409,date+" 的全天安排与具体时段不能重复，请先编辑或删除冲突的临时安排。");
+        var after=new ArrayList<>(remaining);after.removeIf(o->time.equals(str(o,"startTime")));after.add(Map.of("startTime",time,"capacity",cap,"closed",closed));
+        checkScheduleCapacity(store,date,rules,after);
+        if(edit&&!date.equals(originalDate)){
+            var old=d.rows("SELECT start_time,capacity,closed FROM slot_override WHERE store_id=? AND booking_date=? ORDER BY start_time",store,originalDate);
+            old.removeIf(o->originalTimeEquals(o,oldTime));checkScheduleCapacity(store,originalDate,rules,old);
+        }
+        if(edit)d.update("DELETE FROM slot_override WHERE store_id=? AND booking_date=? AND start_time=?",store,originalDate,originalTime);
         d.update("DELETE FROM slot_override WHERE store_id=? AND booking_date=? AND start_time=?",store,date,time);d.update("INSERT INTO slot_override VALUES(?,?,?,?,?)",store,date,time,cap,closed);d.audit(a,store,"slots.update",date+" "+time,"名额="+cap+",关闭="+closed);
+    }
+    private boolean originalTimeEquals(Map<String,Object> row,String time){return time.equals(str(row,"startTime"));}
+    @Transactional public Map<String,Object> deleteSlotOverride(Admin a,String store,Map<String,Object> body){
+        a.store(store);locks.acquire("store:"+store);var rules=rules(store);String date=scheduleDate(body,"date",false),time=text(body,"time",1,5);
+        expectedOverride(store,date,time,body);
+        var remaining=d.rows("SELECT start_time,capacity,closed FROM slot_override WHERE store_id=? AND booking_date=? ORDER BY start_time",store,date);
+        remaining.removeIf(o->time.equals(str(o,"startTime")));checkScheduleCapacity(store,date,rules,remaining);
+        d.update("DELETE FROM slot_override WHERE store_id=? AND booking_date=? AND start_time=?",store,date,time);
+        d.audit(a,store,"slots.delete",date+" "+time,"删除临时安排，恢复预约规则及仍保留的安排");return Map.of("deleted",true);
     }
 }

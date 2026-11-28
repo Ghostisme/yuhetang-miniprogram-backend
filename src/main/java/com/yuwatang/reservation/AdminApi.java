@@ -24,6 +24,7 @@ class AdminApi {
     @PutMapping("/stores/{id}/rules") @Permit("rules:write")Map<String,Object> rules(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){return catalog.saveRules(auth.admin(r),id,in);}
     @PutMapping("/stores/{id}/slots") @Permit("rules:write")Map<String,Object> slots(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){catalog.slotOverride(auth.admin(r),id,in);return Map.of("saved",true);}
     @GetMapping("/stores/{id}/slots") @Permit("rules:write")List<Map<String,Object>> slotOverrides(HttpServletRequest r,@PathVariable String id){auth.admin(r).store(id);return catalog.slotOverrides(id);}
+    @DeleteMapping("/stores/{id}/slots") @Permit("rules:write")Map<String,Object> deleteSlotOverride(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){return catalog.deleteSlotOverride(auth.admin(r),id,in);}
     @GetMapping("/therapists") @Permit("therapists:read")List<Map<String,Object>> therapists(HttpServletRequest r,@RequestParam(defaultValue="") String storeId){return service.therapists(auth.admin(r),storeId);}
     @PutMapping("/therapists") @Permit("therapists:write")Map<String,Object> therapist(HttpServletRequest r,@RequestBody Map<String,Object> in){service.saveTherapist(auth.admin(r),in);return Map.of("saved",true);}
     @DeleteMapping("/therapists/{id}") @Permit("therapists:write")Map<String,Object> deleteTherapist(HttpServletRequest r,@PathVariable String id){service.deleteTherapist(auth.admin(r),id);return Map.of("deleted",true);}
