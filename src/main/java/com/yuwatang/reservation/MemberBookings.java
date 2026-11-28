@@ -10,11 +10,17 @@ class MemberBookings {
     final Data d;
     MemberBookings(Data d){this.d=d;}
 
-    void snapshot(String appointment,String identity,Admin actor,String phone,String store){
-        List<Map<String,Object>> profiles;
-        if(actor==null) profiles=d.rows("SELECT cp.* FROM customer_profile cp JOIN customer_account ca ON ca.customer_profile_id=cp.id WHERE ca.identity_id=? AND ca.phone_verified_at IS NOT NULL AND cp.phone=?",identity,phone);
-        else profiles=d.rows("SELECT * FROM customer_profile WHERE phone=?",phone);
-        var profile=profiles.isEmpty()?Map.<String,Object>of():profiles.get(0);
+    Map<String,Object> profile(String identity,Admin actor,String phone){
+        if(actor==null){
+            var profiles=d.rows("SELECT cp.*,ca.phone_verified_at,ca.authorized_phone FROM customer_profile cp JOIN customer_account ca ON ca.customer_profile_id=cp.id WHERE ca.identity_id=?",identity);
+            if(profiles.isEmpty()||!phone.equals(MemberPhone.authorized(profiles.get(0))))return Map.of();
+            return profiles.get(0);
+        }
+        var hits=MemberMatching.phoneHits(d,phone);
+        return hits.size()==1&&hits.get(0).trusted()?d.one("SELECT * FROM customer_profile WHERE id=?",hits.get(0).id()):Map.of();
+    }
+
+    void snapshot(String appointment,Map<String,Object> profile,Admin actor,String store){
         boolean verified=bool(profile,"memberVerified");
         String home=verified?str(profile,"originalStoreId"):"";
         if(!home.isBlank()&&d.count("SELECT COUNT(*) FROM store WHERE id=?",home)==0)home="";

@@ -16,6 +16,7 @@ public class BookingService {
     static final Map<String,String> LABELS=Map.of("PENDING","待门店确认","CONFIRMED","门店已确认","ARRIVED","已到店","COMPLETED","已完成","CANCELLED","已取消","NO_SHOW","未到店");
     BookingService(Data d,CatalogService c,NotificationService n,MemberBookings members,PaymentReservations payments){this.d=d;catalog=c;notifications=n;reschedules=new RescheduleRequests(d,c);this.members=members;this.payments=payments;}
     @Transactional(isolation=Isolation.READ_COMMITTED) public Map<String,Object> create(Map<String,Object> in,String customer,Admin actor,String key){
+        MemberMatching.lock(d);
         if(key==null||!key.matches("[A-Za-z0-9_-]{8,100}"))throw error(400,"缺少有效的重复提交保护标识。");
         String owner=actor==null?"customer:"+customer:"admin:"+actor.id();
         catalog.guard("store:"+text(in,"storeId",1,64),"phone:"+text(in,"phone",11,11),"request:"+owner+":"+key);
@@ -29,7 +30,12 @@ public class BookingService {
         String id="YHT-"+UUID.randomUUID().toString().substring(0,12).replace("-","").toUpperCase(Locale.ROOT),now=now(),status=actor==null?"PENDING":"CONFIRMED",source=actor==null?"MINIPROGRAM":text(in,"source",1,24);if(!Set.of("MINIPROGRAM","PHONE","WECHAT","DIANPING","WALKIN").contains(source))throw error(400,"预约来源不正确。");
         d.update("INSERT INTO appointment(id,customer_id,store_id,service_id,service_name,customer_name,phone,booking_date,start_time,headcount,therapist_intent_id,therapist_intent_name,member_claim,visited_claim,remark,sensitive_consent,status,source,version,created_at,updated_at,idempotency_owner,idempotency_key,request_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",id,customer,store,service,str(srv,"name"),name,phone,date,time,headcount,intent,intentName,member,visited,remark,sensitive,status,source,1,now,now,owner,key,hash);
         history(id,status,actor==null?"申请已提交，等待门店人工确认；具体接待以门店确认为准。":"前台代约并确认",actor==null?"客户本人":actor.name());
-        customerRelation(store,name,phone,source);members.snapshot(id,customer,actor,phone,store);var record=get(id);payments.initialize(record);if(actor!=null)d.audit(actor,store,"appointment.create",id,"前台代约来源="+source);event(record,"appointment.created");return view(record,actor!=null);
+        var memberProfile=members.profile(customer,actor,phone);
+        if(memberProfile.isEmpty()){
+            String related=customerRelation(store,name,phone,source);
+            if(actor!=null&&!related.isBlank())memberProfile=d.one("SELECT * FROM customer_profile WHERE id=?",related);
+        }else customerProfileRelation(store,str(memberProfile,"id"),source);
+        members.snapshot(id,memberProfile,actor,store);var record=get(id);payments.initialize(record);if(actor!=null)d.audit(actor,store,"appointment.create",id,"前台代约来源="+source);event(record,"appointment.created");return view(record,actor!=null);
     }
     String claim(Map<String,Object> in,String key){String value=text(in,key,1,12);if(!Set.of("YES","NO","UNKNOWN").contains(value))throw error(400,"请选择是否会员/是否来过门店。");return value;}
     String therapist(String id,String store,String service,boolean intent){
@@ -41,7 +47,21 @@ public class BookingService {
         if(!d.strings(p.get("serviceIds")).contains(service))throw error(400,"该调理师不在所选项目资料范围内。");
         return str(t,"name");
     }
-    void customerRelation(String store,String name,String phone,String source){var list=d.rows("SELECT * FROM customer_profile WHERE phone=?",phone);String pid;if(list.isEmpty()){pid=id();d.update("INSERT INTO customer_profile VALUES(?,?,?,?,?,?,?,?,?)",pid,phone,name,false,"",store,"",null,now());}else pid=str(list.get(0),"id");if(d.count("SELECT COUNT(*) FROM store_customer WHERE store_id=? AND customer_profile_id=?",store,pid)==0)d.update("INSERT INTO store_customer VALUES(?,?,?,?,?)",store,pid,"",source,null);CustomerProfiles.source(d,pid,source);}
+    String customerRelation(String store,String name,String phone,String source){
+        var hits=MemberMatching.phoneHits(d,phone);
+        // A booking contact is not authority to choose between marked or conflicting member records.
+        if(hits.size()>1||hits.size()==1&&!hits.get(0).trusted())return "";
+        String pid;
+        if(hits.isEmpty()){pid=id();d.update("INSERT INTO customer_profile VALUES(?,?,?,?,?,?,?,?,?)",pid,phone,name,false,"",store,"",null,now());}
+        else pid=hits.get(0).id();
+        customerProfileRelation(store,pid,source);
+        return pid;
+    }
+    void customerProfileRelation(String store,String pid,String source){
+        if(d.count("SELECT COUNT(*) FROM store_customer WHERE store_id=? AND customer_profile_id=?",store,pid)==0)
+            d.update("INSERT INTO store_customer VALUES(?,?,?,?,?)",store,pid,"",source,null);
+        CustomerProfiles.source(d,pid,source);
+    }
     Map<String,Object> get(String id){return d.one("SELECT * FROM appointment WHERE id=?",id);}
     void history(String id,String status,String note,String operator){d.update("INSERT INTO appointment_history VALUES(?,?,?,?,?,?)",id(),id,status,note.substring(0,Math.min(500,note.length())),operator,now());}
     Map<String,Object> customerActions(Map<String,Object> booking){return AppointmentPolicy.actions(booking,catalog.rules(str(booking,"storeId")),reschedules.latest(str(booking,"id")),OffsetDateTime.now(ZONE));}
