@@ -8,7 +8,7 @@ final class RbacPolicy {
     private RbacPolicy() {}
     static final Set<String> HEADQUARTERS_ONLY=Set.of("content:write","content:publish","roles:write",
         "chat:route","customers:master","appointments:export","customers:export","imports:write","integrations:read","integrations:write",
-        "wechat-menu:read","wechat-menu:write","wechat-menu:publish","wallets:opening");
+        "wechat-menu:read","wechat-menu:write","wechat-menu:publish","service-replies:read","service-replies:write","wallets:opening");
     static final Map<String,List<String>> REQUIRES=Map.ofEntries(
         Map.entry("integrations:write",List.of("integrations:read")),
         Map.entry("wallets:read",List.of("customers:read")),
@@ -16,6 +16,7 @@ final class RbacPolicy {
         Map.entry("wallets:opening",List.of("wallets:read","wallets:write","customers:read")),
         Map.entry("wechat-menu:write",List.of("wechat-menu:read")),
         Map.entry("wechat-menu:publish",List.of("wechat-menu:read")),
+        Map.entry("service-replies:write",List.of("service-replies:read")),
         Map.entry("services:write",List.of("services:read")),
         Map.entry("content:write",List.of("content:read")),
         Map.entry("content:publish",List.of("content:read")),

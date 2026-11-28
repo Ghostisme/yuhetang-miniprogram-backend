@@ -68,11 +68,12 @@ class ProductionBootstrapTest {
 
     @Test void productionStartsWithNoBusinessRowsAndAWorkingHeadquartersLogin(){
         assertEquals(1,d.count("SELECT COUNT(*) FROM app_user"));assertEquals(3,d.count("SELECT COUNT(*) FROM app_role"));
-        assertTrue(hq().hq());assertTrue(hq().permissions().containsAll(List.of("imports:write","content:write","content:publish","chat:reply")));
+        assertTrue(hq().hq());assertTrue(hq().permissions().containsAll(List.of("imports:write","content:write","content:publish","chat:reply","service-replies:read","service-replies:write")));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM role_permission WHERE role_id IN ('manager','frontdesk') AND permission_code LIKE 'service-replies:%'"));
         var site=d.object(d.one("SELECT published_json FROM site_config WHERE id='brand'").get("publishedJson"));
         for(String key:List.of("services","stores","products","galleryGroups","assetLibrary"))assertTrue(catalog.collection(site,key).isEmpty(),key);
         assertEquals("",str(site,"brandStory"));assertEquals("",str(d.object(site.get("hero")),"image"));
-        Set<String> systemTables=Set.of("flyway_schema_history","permission","app_role","role_permission","app_user","user_role","site_config","app_setting","booking_guard","job_lease","wechat_service_menu");
+        Set<String> systemTables=Set.of("flyway_schema_history","permission","app_role","role_permission","app_user","user_role","site_config","app_setting","booking_guard","job_lease","wechat_service_menu","wechat_service_reply_config");
         for(var row:d.rows("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")){
             String table=str(row,"tableName");if(!systemTables.contains(table))assertEquals(0,d.count("SELECT COUNT(*) FROM "+table),table);
         }

@@ -14,16 +14,16 @@ import static com.yuwatang.reservation.Data.*;
 /** Customer balance lookup in the official account. Independent of mini-program chat and staff OAuth. */
 @Service
 class MemberServiceMessages {
-    final Data d;final MemberWallets wallets;final TransactionTemplate tx;final WechatMessageCodec codec;
+    final Data d;final MemberWallets wallets;final TransactionTemplate tx;final WechatMessageCodec codec;final ServiceAutoReplies replies;
     final String appId;final boolean enabled;
     final SecureRandom random=new SecureRandom();
     final Cache<String,AtomicInteger> limits=Caffeine.newBuilder().maximumSize(20000).expireAfterWrite(Duration.ofMinutes(1)).build();
-    MemberServiceMessages(Data d,MemberWallets wallets,PlatformTransactionManager tm,
+    MemberServiceMessages(Data d,MemberWallets wallets,PlatformTransactionManager tm,ServiceAutoReplies replies,
             @Value("${app.wechat.service-app-id:}")String appId,
             @Value("${app.wechat.service-message-token:}")String token,
             @Value("${app.wechat.service-message-aes-key:}")String key,
             @Value("${app.wechat.service-message-allow-plaintext:false}")boolean plain){
-        this.d=d;this.wallets=wallets;tx=new TransactionTemplate(tm);this.appId=appId;
+        this.d=d;this.wallets=wallets;this.replies=replies;tx=new TransactionTemplate(tm);this.appId=appId;
         codec=new WechatMessageCodec(d,token,key,appId,plain);
         enabled=!appId.isBlank()&&token.matches("[a-zA-Z0-9]{3,32}")&&(plain||key.matches("[A-Za-z0-9+/]{43}"));
     }
@@ -68,21 +68,26 @@ class MemberServiceMessages {
             if(!previous.isEmpty())return str(previous.get(0),"replyText");
             d.update("DELETE FROM member_service_receipt WHERE expires_epoch<?",epoch);
             limit("receive:"+from,30);
-            String command=str(message,"Content").strip(),reply="";
+            var config=replies.config();
+            String command=java.text.Normalizer.normalize(str(message,"Content"),java.text.Normalizer.Form.NFKC).strip(),reply="",rule="未匹配",trigger=type.equals("text")?"TEXT":"EVENT";
             if(type.equals("event")){
-                if(event.equalsIgnoreCase("unsubscribe")){d.update("DELETE FROM member_service_binding WHERE app_id=? AND openid=?",appId,from);}
-                else if(event.equalsIgnoreCase("CLICK")&&str(message,"EventKey").equals("MEMBER_BALANCE"))reply=balance(from);
-                else if(event.equalsIgnoreCase("subscribe"))reply="欢迎关注裕和堂 YU Health。发送“余额”可查询会员余额；首次查询请先在预约小程序的个人资料中完成手机号授权和服务号绑定。";
-            }else if(command.matches("(?i)绑定\\s*[A-Z2-9]{12}"))reply=bind(from,command.replaceFirst("^绑定\\s*","").toUpperCase(Locale.ROOT));
-            else if(Set.of("余额","查余额","会员余额","balance").contains(command.toLowerCase(Locale.ROOT)))reply=balance(from);
+                if(event.equalsIgnoreCase("unsubscribe")){d.update("DELETE FROM member_service_binding WHERE app_id=? AND openid=?",appId,from);rule="取消关注并解除余额绑定";trigger="UNSUBSCRIBE";}
+                else if(event.equalsIgnoreCase("CLICK")&&str(message,"EventKey").equals("MEMBER_BALANCE")){reply=balance(from,config);rule=replies.match(config,"MENU","","MEMBER_BALANCE").name();trigger="MENU";}
+                else {var matched=replies.match(config,event.equalsIgnoreCase("subscribe")?"SUBSCRIBE":event.equalsIgnoreCase("CLICK")?"MENU":"OTHER","",str(message,"EventKey"));reply=matched.content();rule=matched.name();trigger=matched.trigger();}
+            }else if(command.matches("(?i)绑定\\s*[A-Z2-9]{12}"))reply=bind(from,command.replaceFirst("^绑定\\s*","").toUpperCase(Locale.ROOT),config);
+            else if(ServiceAutoReplies.balanceCommand(command)){reply=balance(from,config);rule=replies.match(config,"TEXT",command,"").name();trigger="SYSTEM";}
             else if(Set.of("解绑","解除绑定").contains(command)){d.update("DELETE FROM member_service_binding WHERE app_id=? AND openid=?",appId,from);reply="服务号余额查询已解绑。再次查询请在小程序中重新生成绑定码。";}
             else if(command.startsWith("绑定"))reply="绑定口令格式不正确，请复制小程序“会员余额 → 服务号查询”中新生成的完整口令，5分钟内发送。";
-            // Persist only handled replies; unknown messages may be handled by future official-account features.
+            else {var matched=replies.match(config,"TEXT",command,"");reply=matched.content();rule=matched.name();}
+            if(type.equals("text")&&ServiceAutoReplies.systemCommand(command)&&!ServiceAutoReplies.balanceCommand(command)){rule="系统会员指令";trigger="SYSTEM";}
+            replies.record(receipt,trigger,rule,!reply.isBlank());
+            // Retry receipts and the passive reply are committed together; configuration edits
+            // never change an already processed message or replay its binding side effects.
             String xml=reply.isBlank()?"":textXml(from,to,reply);
             d.update("INSERT INTO member_service_receipt VALUES(?,?,?)",receipt,xml,epoch+600);return xml;
         });
     }
-    String bind(String openid,String code){
+    String bind(String openid,String code,Map<String,Object> config){
         limit("bind:"+openid,5);
         String hash=CustomerProfiles.digest(appId+":"+code);
         var codes=d.rows("SELECT * FROM member_service_code WHERE code_hash=? AND app_id=? AND used=FALSE AND expires_epoch>=?",hash,appId,Instant.now().getEpochSecond());
@@ -95,12 +100,15 @@ class MemberServiceMessages {
         if(d.update("UPDATE member_service_code SET used=TRUE WHERE code_hash=? AND used=FALSE",hash)!=1)return "绑定口令已使用，请重新生成。";
         d.update("DELETE FROM member_service_binding WHERE app_id=? AND customer_profile_id=?",appId,pid);
         d.update("INSERT INTO member_service_binding VALUES(?,?,?,?,?,?)",appId,openid,pid,c.get("identityId"),c.get("phoneSnapshot"),now());
-        return "绑定成功。以后发送“余额”即可查询您的会员账户。\n"+balance(openid);
+        return (replies.match(config,"TEXT","余额","").system()?"绑定成功。以后发送“余额”即可查询您的会员账户。":"绑定成功。")+"\n"+balance(openid,config);
     }
-    String balance(String openid){
+    String balance(String openid,Map<String,Object> config){
+        var configured=replies.match(config,"TEXT","余额","");
+        if(!configured.system())return configured.content();
         var bindings=d.rows("SELECT b.customer_profile_id FROM member_service_binding b JOIN customer_account a ON a.identity_id=b.identity_id JOIN customer_profile p ON p.id=a.customer_profile_id WHERE b.app_id=? AND b.openid=? AND b.customer_profile_id=a.customer_profile_id AND b.phone_snapshot=p.phone AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>''",appId,openid);
         if(bindings.isEmpty())return "为保护会员资料，请先进入裕和堂预约小程序，打开“我的预约 → 个人资料 → 会员余额 → 服务号查询”，复制绑定口令并发送到本服务号。绑定后发送“余额”即可查询。";
-        String pid=str(bindings.get(0),"customerProfileId");var accounts=wallets.accounts(pid,"",false);
+        String pid=str(bindings.get(0),"customerProfileId");
+        var accounts=wallets.accounts(pid,"",false);
         if(accounts.isEmpty()){
             boolean member=bool(d.one("SELECT member_verified FROM customer_profile WHERE id=?",pid),"memberVerified");
             return member?"您的会员身份已确认，余额账户尚未迁入新系统。请联系门店核对原账户；暂未录入不代表余额为0。账户迁入后可直接发送“余额”查询，无需重新绑定。"

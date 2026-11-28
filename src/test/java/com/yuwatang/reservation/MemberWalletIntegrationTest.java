@@ -158,6 +158,19 @@ class MemberWalletIntegrationTest {
         assertTrue(callback(code,"oa-two","wx-two",200).contains("失效"));assertEquals(1,d.count("SELECT COUNT(*) FROM member_service_binding"));
         code=issue();d.update("UPDATE member_service_code SET expires_epoch=1");assertTrue(callback(code,"oa-one","wx-expired",200).contains("失效"));
     }
+    @Test void consultationModeHidesEvenBoundBalancesAndCanResumeWithoutChangingTheAccount()throws Exception{
+        open("yuyao","3928");String original=str(d.one("SELECT config_json FROM wechat_service_reply_config WHERE id='default'"),"configJson");
+        try{
+            var config=d.object(original);config.put("balance",Map.of("mode","CONTACT","content","余额请咨询门店。"));
+            d.update("UPDATE wechat_service_reply_config SET config_json=? WHERE id='default'",d.stringify(config));
+            String bound=callback(issue(),"oa-contact","contact-bind-wallet",200);assertTrue(bound.contains("绑定成功"));assertTrue(bound.contains("余额请咨询门店。"));assertFalse(bound.contains("3928.00"));assertFalse(bound.contains("以后发送"));
+            assertTrue(bool(json(get("/api/me/wallet-service"),token,null,200),"bound"));
+            String contact=callback("余额","oa-contact","contact-wallet",200);assertTrue(contact.contains("余额请咨询门店。"));assertFalse(contact.contains("3928.00"));
+            assertTrue(d.stringify(json(get("/api/me/wallets"),token,null,200)).contains("392800"));
+            config.put("balance",Map.of("mode","QUERY","content","余额请咨询门店。"));d.update("UPDATE wechat_service_reply_config SET config_json=? WHERE id='default'",d.stringify(config));
+            assertTrue(callback("余额","oa-contact","contact-resumed",200).contains("3928.00"));assertEquals(1,d.count("SELECT COUNT(*) FROM member_service_binding"));
+        }finally{d.update("UPDATE wechat_service_reply_config SET config_json=? WHERE id='default'",original);}
+    }
     @Test void unbindingOrPhoneChangeRemovesBalanceDisclosure()throws Exception{
         open("yuyao","3928");callback(issue(),"oa-one","bind-one",200);
         json(delete("/api/me/wallet-service"),token,null,200);assertFalse(callback("余额","oa-one","after-unbind",200).contains("3928.00"));
