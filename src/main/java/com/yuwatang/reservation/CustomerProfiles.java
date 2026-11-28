@@ -12,10 +12,10 @@ import static com.yuwatang.reservation.Data.*;
 /** Link WeChat identities to shared customer records only after phone authorization. */
 @Service
 class CustomerProfiles {
-    final Data d;final WechatGateway wx;final TransactionTemplate tx;
+    final Data d;final WechatGateway wx;final TransactionTemplate tx;final MemberMatching matching;
     static final Set<String> SOURCES=Set.of("MINIPROGRAM","DIANPING","WECHAT","PHONE","WALKIN","IMPORT");
-    CustomerProfiles(Data d,WechatGateway wx,PlatformTransactionManager tm){
-        this.d=d;this.wx=wx;tx=new TransactionTemplate(tm);
+    CustomerProfiles(Data d,WechatGateway wx,PlatformTransactionManager tm,MemberMatching matching){
+        this.d=d;this.wx=wx;this.matching=matching;tx=new TransactionTemplate(tm);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
     static void recordLogin(Data d,String identity){
@@ -34,13 +34,16 @@ class CustomerProfiles {
         var account=d.one("SELECT a.*,i.is_development FROM customer_account a JOIN customer_identity i ON i.id=a.identity_id WHERE a.identity_id=?",identity);
         String pid=str(account,"customerProfileId");
         var profile=pid.isBlank()?Map.<String,Object>of():d.one("SELECT * FROM customer_profile WHERE id=?",pid);
-        boolean verified=!pid.isBlank()&&!str(account,"phoneVerifiedAt").isBlank();
+        var authorization=new LinkedHashMap<>(account);authorization.put("phone",str(profile,"phone"));
+        String authorizedPhone=MemberPhone.authorized(authorization);boolean verified=!authorizedPhone.isBlank();
         String name=str(account,"displayName");if(name.isBlank())name=str(profile,"name");
         Map<String,Object> result=new LinkedHashMap<>();
-        result.put("name",name);result.put("phone",verified?str(profile,"phone"):"");
+        result.put("name",name);result.put("phone",authorizedPhone);
         result.put("phoneVerified",verified);result.put("memberVerified",verified&&bool(profile,"memberVerified"));
         result.put("memberStatus",verified&&bool(profile,"memberVerified")?"MEMBER":"NON_MEMBER");
         result.put("memberGrade",verified?str(profile,"memberGrade"):"");
+        result.put("memberLinkStatus",!verified?"PHONE_REQUIRED":pid.isBlank()?"REVIEW_REQUIRED":bool(profile,"memberVerified")?"LINKED":"NOT_FOUND");
+        result.put("memberLinkRule",str(account,"membershipLinkRule"));
         String home=verified&&bool(profile,"memberVerified")?str(profile,"originalStoreId"):"";
         var stores=home.isBlank()?List.<Map<String,Object>>of():d.rows("SELECT id,name FROM store WHERE id=?",home);
         result.put("memberStoreId",stores.isEmpty()?"":home);result.put("memberStoreName",stores.isEmpty()?"":str(stores.get(0),"name"));
@@ -53,6 +56,7 @@ class CustomerProfiles {
     Map<String,Object> save(String identity,Map<String,Object> input){
         checkFields(input,Set.of("name","consent"));String name=customerName(input);consent(input);
         return tx.execute(status->{
+            MemberMatching.lock(d);
             new BookingLocks(d).acquire("customer-account:"+identity);
             var old=d.one("SELECT * FROM customer_account WHERE identity_id=?",identity);
             writeName(identity,old,name);return get(identity);
@@ -70,16 +74,29 @@ class CustomerProfiles {
         return tx.execute(status->bind(identity,number,name,hash));
     }
     Map<String,Object> bind(String identity,String phone,String name,String hash){
-        if(!CustomerRecords.validPhone(phone))throw error(400,"未取得有效的授权联系电话，请重新授权。");
+        var formatted=MemberPhone.parse(phone);
+        if(!formatted.valid()||formatted.review())throw error(400,"未取得有效的授权联系电话，请重新授权。");
+        phone=formatted.normalized();
+        MemberMatching.lock(d);
         new BookingLocks(d).acquire("customer-account:"+identity,"phone:"+phone);
         var account=d.one("SELECT * FROM customer_account WHERE identity_id=?",identity);
-        var profiles=d.rows("SELECT * FROM customer_profile WHERE phone=?",phone);String pid;
-        if(profiles.isEmpty()){
+        String previous=str(account,"customerProfileId");String pid=null,rule="";
+        var oldPhone=new LinkedHashMap<>(account);
+        if(!previous.isBlank())oldPhone.put("phone",str(d.one("SELECT phone FROM customer_profile WHERE id=?",previous),"phone"));
+        var hits=matching.phoneHits(phone);
+        if(!previous.isBlank()&&phone.equals(MemberPhone.authorized(oldPhone))){pid=previous;rule=str(account,"membershipLinkRule");if(rule.isBlank())rule="EXISTING_LINK";}
+        else if(hits.isEmpty()){
             pid=id();d.update("INSERT INTO customer_profile VALUES(?,?,?,?,?,?,?,?,?)",pid,phone,name,false,"",null,"",null,now());
-        }else pid=str(profiles.get(0),"id");
+            rule="NEW_PROFILE";
+        }else if(hits.size()==1&&hits.get(0).trusted()){pid=hits.get(0).id();rule=hits.get(0).rules().contains("VERIFIED_PHONE")?"VERIFIED_PHONE":"PHONE_MATCH";}
+        else rule="REVIEW_REQUIRED";
         // Keep imported membership, master names and existing store notes authoritative.
-        d.update("UPDATE customer_account SET customer_profile_id=?,phone_verified_at=? WHERE identity_id=?",pid,now(),identity);
-        account.put("customerProfileId",pid);writeName(identity,account,name);source(d,pid,"MINIPROGRAM");
+        d.update("UPDATE customer_account SET customer_profile_id=?,phone_verified_at=?,authorized_phone=?,membership_link_rule=? WHERE identity_id=?",pid,now(),phone,rule,identity);
+        if(!Objects.equals(previous,pid)){
+            d.update("DELETE FROM member_service_code WHERE identity_id=?",identity);
+            d.update("DELETE FROM member_service_binding WHERE identity_id=?",identity);
+        }
+        account.put("customerProfileId",pid);writeName(identity,account,name);if(pid!=null)source(d,pid,"MINIPROGRAM");
         d.update("INSERT INTO customer_phone_receipt VALUES(?,?,?,?)",hash,identity,pid,now());return get(identity);
     }
     private void writeName(String identity,Map<String,Object> previous,String name){

@@ -135,6 +135,7 @@ class Ku52MemberSync {
         String customer=text(in,"customerProfileId",1,64),lease=text(in,"leaseToken",1,64),state=text(in,"state",1,24);
         if(!Set.of("READY","NO_MATCH","LOGIN_REQUIRED","ERROR").contains(state))throw error(400,"同步状态不正确。");
         return tx.execute(status->{
+            MemberMatching.lock(d);
             new BookingLocks(d).acquire(LOCKS);
             var job=d.one("SELECT * FROM ku52_sync_job WHERE customer_profile_id=? FOR UPDATE",customer);
             if(!lease.equals(str(job,"leaseToken"))||((Number)job.get("leaseUntil")).longValue()<System.currentTimeMillis())throw error(409,"同步任务租约已失效，请重新领取。");

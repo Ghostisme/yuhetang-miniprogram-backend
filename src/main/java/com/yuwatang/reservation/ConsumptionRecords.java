@@ -82,6 +82,7 @@ class ConsumptionRecords {
         if(business.isAfter(OffsetDateTime.now(ZONE).plusMinutes(5)))throw error(400,"历史消费时间不能晚于当前时间。");
         String hash=wallets.fingerprint("legacy-consumption:"+customer,in),time=business.toString();
         return wallets.tx.execute(status->{
+            MemberMatching.lock(d);
             new BookingLocks(d).acquire("consumption-key:"+key,"consumption-order:"+store+":"+reference);
             var replay=d.rows("SELECT * FROM customer_consumption_history WHERE request_key=?",key);
             if(!replay.isEmpty()){

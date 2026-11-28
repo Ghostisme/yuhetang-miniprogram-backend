@@ -32,13 +32,15 @@ class MemberServiceMessages {
         return Map.of("available",enabled,"bound",validBindingForProfile(str(account,"customerProfileId")),"expiresIn",300);
     }
     boolean validBindingForProfile(String profile){
-        return d.count("SELECT COUNT(*) FROM member_service_binding b JOIN customer_account a ON a.identity_id=b.identity_id JOIN customer_profile p ON p.id=a.customer_profile_id WHERE b.app_id=? AND b.customer_profile_id=? AND b.customer_profile_id=a.customer_profile_id AND b.phone_snapshot=p.phone AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>''",appId,profile)>0;
+        return d.rows("SELECT b.phone_snapshot,a.authorized_phone,a.phone_verified_at,p.phone FROM member_service_binding b JOIN customer_account a ON a.identity_id=b.identity_id JOIN customer_profile p ON p.id=a.customer_profile_id WHERE b.app_id=? AND b.customer_profile_id=? AND b.customer_profile_id=a.customer_profile_id",appId,profile).stream().anyMatch(MemberServiceMessages::validSnapshot);
     }
+    static boolean validSnapshot(Map<String,Object> row){String phone=MemberPhone.authorized(row);return !phone.isBlank()&&phone.equals(str(row,"phoneSnapshot"));}
     void limit(String key,int ceiling){if(limits.get(key,ignored->new AtomicInteger()).incrementAndGet()>ceiling)throw error(429,"操作较频繁，请稍后再试。");}
     Map<String,Object> code(String identity){
         if(!enabled)throw error(409,"服务号余额查询尚未启用，请联系门店。");
         limit("issue:"+identity,5);
         return tx.execute(status->{
+            MemberMatching.lock(d);
             new BookingLocks(d).acquire("member-service:"+appId);
             var current=wallets.verified(identity);String pid=str(current,"customerProfileId");
             d.update("DELETE FROM member_service_code WHERE (app_id=? AND customer_profile_id=?) OR expires_epoch<?",appId,pid,Instant.now().minusSeconds(600).getEpochSecond());
@@ -50,6 +52,7 @@ class MemberServiceMessages {
     }
     Map<String,Object> unbind(String identity){
         return tx.execute(status->{
+            MemberMatching.lock(d);
             new BookingLocks(d).acquire("member-service:"+appId);var account=wallets.verified(identity);
             d.update("DELETE FROM member_service_binding WHERE app_id=? AND customer_profile_id=?",appId,account.get("customerProfileId"));
             d.update("DELETE FROM member_service_code WHERE app_id=? AND customer_profile_id=?",appId,account.get("customerProfileId"));return Map.of("saved",true);
@@ -63,6 +66,7 @@ class MemberServiceMessages {
         String receipt=CustomerProfiles.digest(appId+":"+from+":"+(str(message,"MsgId").isBlank()?d.stringify(new TreeMap<>(message)):str(message,"MsgId")));
         return tx.execute(status->{
             // A single ordered guard covers code consumption, binding and retry receipts together.
+            MemberMatching.lock(d);
             new BookingLocks(d).acquire("member-service:"+appId);
             long epoch=Instant.now().getEpochSecond();var previous=d.rows("SELECT reply_text FROM member_service_receipt WHERE receipt_key=? AND expires_epoch>=?",receipt,epoch);
             if(!previous.isEmpty())return str(previous.get(0),"replyText");
@@ -93,8 +97,8 @@ class MemberServiceMessages {
         var codes=d.rows("SELECT * FROM member_service_code WHERE code_hash=? AND app_id=? AND used=FALSE AND expires_epoch>=?",hash,appId,Instant.now().getEpochSecond());
         if(codes.isEmpty())return "绑定口令已失效或不正确，请在小程序中重新生成。";
         var c=codes.get(0);String pid=str(c,"customerProfileId");
-        var accounts=d.rows("SELECT a.customer_profile_id,p.phone FROM customer_account a JOIN customer_profile p ON p.id=a.customer_profile_id WHERE a.identity_id=? AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>''",c.get("identityId"));
-        if(accounts.isEmpty()||!pid.equals(str(accounts.get(0),"customerProfileId"))||!str(c,"phoneSnapshot").equals(str(accounts.get(0),"phone")))return "手机号资料已变化，请在小程序中重新核实手机号并生成绑定口令。";
+        var accounts=d.rows("SELECT a.customer_profile_id,a.authorized_phone,a.phone_verified_at,p.phone FROM customer_account a JOIN customer_profile p ON p.id=a.customer_profile_id WHERE a.identity_id=? AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>''",c.get("identityId"));
+        if(accounts.isEmpty()||!pid.equals(str(accounts.get(0),"customerProfileId"))||!str(c,"phoneSnapshot").equals(MemberPhone.authorized(accounts.get(0))))return "手机号资料已变化，请在小程序中重新核实手机号并生成绑定口令。";
         var old=d.rows("SELECT customer_profile_id FROM member_service_binding WHERE app_id=? AND openid=?",appId,openid);
         if(!old.isEmpty()&&!pid.equals(str(old.get(0),"customerProfileId")))return "此微信已绑定其他会员档案。请先发送“解绑”，再重新绑定。";
         if(d.update("UPDATE member_service_code SET used=TRUE WHERE code_hash=? AND used=FALSE",hash)!=1)return "绑定口令已使用，请重新生成。";
@@ -105,7 +109,7 @@ class MemberServiceMessages {
     String balance(String openid,Map<String,Object> config){
         var configured=replies.match(config,"TEXT","余额","");
         if(!configured.system())return configured.content();
-        var bindings=d.rows("SELECT b.customer_profile_id FROM member_service_binding b JOIN customer_account a ON a.identity_id=b.identity_id JOIN customer_profile p ON p.id=a.customer_profile_id WHERE b.app_id=? AND b.openid=? AND b.customer_profile_id=a.customer_profile_id AND b.phone_snapshot=p.phone AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>''",appId,openid);
+        var bindings=d.rows("SELECT b.customer_profile_id,b.phone_snapshot,a.authorized_phone,a.phone_verified_at,p.phone FROM member_service_binding b JOIN customer_account a ON a.identity_id=b.identity_id JOIN customer_profile p ON p.id=a.customer_profile_id WHERE b.app_id=? AND b.openid=? AND b.customer_profile_id=a.customer_profile_id",appId,openid).stream().filter(MemberServiceMessages::validSnapshot).toList();
         if(bindings.isEmpty())return "为保护会员资料，请先进入裕和堂预约小程序，打开“我的预约 → 个人资料 → 会员余额 → 服务号查询”，复制绑定口令并发送到本服务号。绑定后发送“余额”即可查询。";
         String pid=str(bindings.get(0),"customerProfileId");
         if(wallets.source.ku52())return sourceBalance(pid);

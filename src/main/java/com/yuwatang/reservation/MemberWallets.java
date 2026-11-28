@@ -24,8 +24,11 @@ class MemberWallets {
     static long number(Map<String,?> row,String key){return ((Number)row.get(key)).longValue();}
     static String yuan(long fen){return BigDecimal.valueOf(fen,2).toPlainString();}
     Map<String,Object> verified(String identity){
-        var rows=d.rows("SELECT a.*,p.phone FROM customer_account a JOIN customer_profile p ON p.id=a.customer_profile_id WHERE a.identity_id=? AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>''",identity);
-        if(rows.isEmpty())throw error(409,"请先在个人资料中授权手机号，以核实会员账户。");return rows.get(0);
+        var rows=d.rows("SELECT a.*,p.phone FROM customer_account a LEFT JOIN customer_profile p ON p.id=a.customer_profile_id WHERE a.identity_id=?",identity);
+        if(rows.isEmpty()||MemberPhone.authorized(rows.get(0)).isBlank())throw error(409,"请先在个人资料中授权手机号，以核实会员账户。");
+        var row=rows.get(0);
+        if(str(row,"customerProfileId").isBlank())throw error(409,"手机号已授权，会员关联尚待核实。请联系门店提供完整会员号或卡号，核实前不展示其他档案的余额与消费记录。");
+        row.put("phone",MemberPhone.authorized(row));return row;
     }
     List<Map<String,Object>> accounts(String pid,String store,boolean internal){
         var rows=d.rows("SELECT w.*,s.name store_name FROM member_wallet w JOIN store s ON s.id=w.store_id WHERE w.customer_profile_id=?"+(store.isBlank()?"":" AND w.store_id=?")+" ORDER BY s.name,w.created_at,w.id",store.isBlank()?new Object[]{pid}:new Object[]{pid,store});
@@ -91,6 +94,7 @@ class MemberWallets {
         if(cutoff.isAfter(OffsetDateTime.now(ZONE).plusMinutes(5)))throw error(400,"余额核对时间不能晚于当前时间。");
         String hash=fingerprint("opening:"+customer,in);
         return tx.execute(status->{
+            MemberMatching.lock(d);
             new BookingLocks(d).acquire("wallet-key:"+key,"wallet-external:"+store+":"+external);
             var previous=previous(a,key,hash);if(previous!=null)return previous;
             d.one("SELECT id FROM store WHERE id=?",store);var profile=d.one("SELECT * FROM customer_profile WHERE id=?",customer);

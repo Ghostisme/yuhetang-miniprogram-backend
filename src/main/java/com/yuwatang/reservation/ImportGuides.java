@@ -59,12 +59,13 @@ class ImportGuides {
         switch(kind){
             case "members"->{title="会员基础资料";fields=List.of(
                 f("name","客户姓名 / 称呼",true,"示例客户甲","1～60 个字符。匹配到同一原客户档案时会更新称呼。"),
-                f("phone","联系电话",false,"13800000000","可留空。填写大陆11位手机号或带+国家码的国际号码；有号码时文件内不可重复。无号码必须提供 externalId。"),
+                f("phone","联系电话",false,"13800000000","可留空。空格、横线、全角数字和大陆 +86 前缀会标准化；标准化后的号码不得重复。尾部 ! 或！按待核实保留，须提供 externalId，不作为自动认领凭据。"),
                 f("storeId","关联门店 ID",true,"example-store","填写系统内已存在的门店 ID，可从本页门店编号对照中复制。"),
                 f("memberVerified","会员标识",false,"true","支持 true/false、1/0、是/否。留空按非会员处理；会覆盖已有会员标识，务必核实。"),
                 f("memberGrade","会员等级",false,"普通会员","最多 60 个字符；非会员可留空。"),
                 f("externalId","外部会员 / 客户编号",false,"00012345","最多80个字符，保留前导零。无联系电话时必填；按该编号识别重复导入，不是微信OpenID。"));
                 notes.add("已有外部编号优先定位原档案；编号与联系电话对应不同人时停止处理，不自动合并。无号码客户分别保留，不使用虚构手机号。基础资料不迁入余额、会员卡或历史消费。");
+                notes.add("含感叹号的原始号码保留在会员匹配证据中，联系电话保持未核实；不会删除感叹号后自动绑定。可到客户档案的“会员匹配与关联”，凭已授权号码、完整会员号／卡号及姓名人工核实，全程留痕。");
                 notes.add("保留六列模板兼容。可在六列之后追加 phoneStatus、contactNote：phoneStatus 填 NO_PHONE（确认无）、UNKNOWN（未核实）或 PROVIDED（有联系电话），contactNote 填核实说明；留空号码默认尚未核实。");}
             case "therapists"->{title="调理师资料";fields=List.of(
                 f("id","调理师资料 ID",true,"example-therapist","1～64 位字母、数字、横线或下划线；相同 ID 会更新资料，不可通过导入直接转店。"),

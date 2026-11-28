@@ -11,15 +11,17 @@ final class CustomerDirectory {
         SELECT cp.id,cp.name,cp.phone,cp.member_verified,cp.member_grade,cp.shared_note,cp.created_at,cp.original_store_id,
                sc.store_id,sc.private_note,sc.source,FALSE registration_only,
                ac.registered_name,ac.first_login_at,ac.last_login_at,ac.phone_verified_at,
-               cp.external_id,cc.phone_status,cc.contact_note,cp.id customer_number
+               cp.external_id,cc.phone_status,cc.contact_note,cp.id customer_number,COALESCE(mp.needs_review,FALSE) match_review
         FROM customer_profile cp LEFT JOIN store_customer sc ON sc.customer_profile_id=cp.id
         LEFT JOIN customer_contact cc ON cc.customer_profile_id=cp.id
+        LEFT JOIN customer_match_phone mp ON mp.customer_profile_id=cp.id
         LEFT JOIN (SELECT customer_profile_id,MAX(display_name) registered_name,MIN(first_login_at) first_login_at,
                    MAX(last_login_at) last_login_at,MAX(phone_verified_at) phone_verified_at
                    FROM customer_account GROUP BY customer_profile_id) ac ON ac.customer_profile_id=cp.id
         UNION ALL
-        SELECT a.identity_id,a.display_name,'',FALSE,'','',a.first_login_at,NULL,NULL,'','MINIPROGRAM',TRUE,
-               a.display_name,a.first_login_at,a.last_login_at,NULL,NULL,'UNKNOWN','',NULL
+        SELECT a.identity_id,a.display_name,a.authorized_phone,FALSE,'','',a.first_login_at,NULL,NULL,'','MINIPROGRAM',TRUE,
+               a.display_name,a.first_login_at,a.last_login_at,a.phone_verified_at,NULL,'UNKNOWN','',NULL,
+               CASE WHEN a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>'' THEN TRUE ELSE FALSE END
         FROM customer_account a WHERE a.customer_profile_id IS NULL
         """;
     Map<String,Object> list(String store,Map<String,String> filters){
@@ -28,10 +30,11 @@ final class CustomerDirectory {
         String search=filters.getOrDefault("search","").trim();
         if(search.length()>80)throw error(400,"搜索内容过长。");
         if(!search.isBlank()){
-            where.append(" AND (c.name LIKE ? OR c.registered_name LIKE ? OR c.phone LIKE ? OR c.id=? OR c.external_id=? OR EXISTS(SELECT 1 FROM member_wallet mw WHERE mw.customer_profile_id=c.id AND mw.external_account=?"+(store.isBlank()?"":" AND mw.store_id=?")+") OR EXISTS(SELECT 1 FROM ku52_member_card kc WHERE kc.customer_profile_id=c.id AND kc.card_number=?"+(store.isBlank()?"":" AND kc.store_id=?")+"))");
+            where.append(" AND (c.name LIKE ? OR c.registered_name LIKE ? OR c.phone LIKE ? OR c.id=? OR c.external_id=? OR EXISTS(SELECT 1 FROM member_wallet mw WHERE mw.customer_profile_id=c.id AND mw.external_account=?"+(store.isBlank()?"":" AND mw.store_id=?")+") OR EXISTS(SELECT 1 FROM ku52_member_card kc WHERE kc.customer_profile_id=c.id AND (kc.card_number=? OR kc.member_number=?)"+(store.isBlank()?"":" AND kc.store_id=?")+") OR EXISTS(SELECT 1 FROM customer_match_phone mp WHERE mp.customer_profile_id=c.id AND mp.normalized_phone=?) OR EXISTS(SELECT 1 FROM customer_import_key ik WHERE ik.customer_profile_id=c.id AND ik.external_id=?))");
             for(int i=0;i<3;i++)args.add("%"+search.replace("%","").replace("_","").replace("\\","")+"%");
             args.add(search);args.add(search);args.add(search);if(!store.isBlank())args.add(store);
-            args.add(search);if(!store.isBlank())args.add(store);
+            args.add(search);args.add(search);if(!store.isBlank())args.add(store);
+            args.add(search);args.add(search);
         }
         String member=filters.getOrDefault("member","");
         String contact=filters.getOrDefault("phoneStatus","");
@@ -62,10 +65,12 @@ final class CustomerDirectory {
             if(CustomerProfiles.SOURCES.contains(str(row,"source")))channels.add(str(row,"source"));
             if(!str(row,"firstLoginAt").isBlank())channels.add("MINIPROGRAM");
             String rawPhone=str(row,"phone");
+            row.put("matchReview",bool(row,"matchReview")||MemberPhone.parse(rawPhone).review());
             row.put("phoneStatus",rawPhone.isBlank()?(str(row,"phoneStatus").isBlank()?"UNKNOWN":str(row,"phoneStatus")):"PROVIDED");
             row.put("contactNote",str(row,"contactNote"));
             row.put("sources",List.copyOf(channels));row.put("phone",CustomerRecords.mask(rawPhone));
             row.put("phoneVerified",!str(row,"phoneVerifiedAt").isBlank());
+            row.put("memberLinkStatus",bool(row,"registrationOnly")?(!str(row,"phoneVerifiedAt").isBlank()?"REVIEW_REQUIRED":"PHONE_REQUIRED"):"PROFILE");
             row.put("memberStatus",bool(row,"memberVerified")?"MEMBER":"NON_MEMBER");
             row.put("memberStoreName",bool(row,"memberVerified")?storeNames.getOrDefault(str(row,"originalStoreId"),""):"");
         }
@@ -73,6 +78,7 @@ final class CustomerDirectory {
     }
     static int page(String input){try{int page=Integer.parseInt(input);if(page<1||page>100000)throw new NumberFormatException();return page;}catch(NumberFormatException e){throw error(400,"分页参数不正确。");}}
     void save(Admin a,String id,Map<String,Object> in){
+        MemberMatching.lock(d);
         String store=text(in,"storeId",0,64);a.store(store);var previous=d.one("SELECT * FROM customer_profile WHERE id=?",id);
         String lockedPhone=str(previous,"phone");
         new BookingLocks(d).acquire("customer-profile:"+id,"phone:"+lockedPhone,"phone:"+str(in,"phone"));
@@ -86,7 +92,10 @@ final class CustomerDirectory {
         }else if(!a.hq()||!a.permissions().contains("customers:master"))throw error(403,"只有总部可维护未关联门店的客户档案。");
         if(a.hq()&&a.permissions().contains("customers:master")){
             if(contactEdit){
-                String phone=in.containsKey("phone")?text(in,"phone",0,20):str(previous,"phone");
+                String phone=in.containsKey("phone")?text(in,"phone",0,100):str(previous,"phone");
+                var parsed=MemberPhone.parse(phone);
+                if(!phone.isBlank()&&(!parsed.valid()||parsed.review()))throw error(400,"请核实完整联系电话，带感叹号资料不能直接作为已核实号码。");
+                phone=parsed.normalized();
                 var contact=d.rows("SELECT phone_status,contact_note FROM customer_contact WHERE customer_profile_id=?",id);
                 String oldStatus=contact.isEmpty()?"":str(contact.get(0),"phoneStatus"),oldNote=contact.isEmpty()?"":str(contact.get(0),"contactNote");
                 String status=CustomerRecords.state(phone,in.containsKey("phoneStatus")?text(in,"phoneStatus",0,16):oldStatus);

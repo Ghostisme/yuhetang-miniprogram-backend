@@ -24,6 +24,9 @@ final class CustomerRecords {
         return phone.length()>7?phone.substring(0,3)+"****"+phone.substring(phone.length()-4):"****";
     }
     void contact(String pid,String phone,String status,String note){
+        var formatted=MemberPhone.parse(phone);
+        if(!phone.isBlank()&&(!formatted.valid()||formatted.review()))throw error(400,"联系电话含异常标记，请先核实完整号码；不要直接删除感叹号后关联。");
+        phone=formatted.normalized();
         state(phone,status);
         String previous=str(d.one("SELECT phone FROM customer_profile WHERE id=?",pid),"phone");
         if(!previous.equals(phone)){
@@ -34,6 +37,8 @@ final class CustomerRecords {
             d.update("UPDATE customer_account SET phone_verified_at=NULL WHERE customer_profile_id=?",pid);
             d.update("DELETE FROM member_service_code WHERE customer_profile_id=?",pid);
             d.update("DELETE FROM member_service_binding WHERE customer_profile_id=?",pid);
+            d.update("DELETE FROM customer_verified_phone WHERE customer_profile_id=?",pid);
+            d.update("UPDATE customer_match_phone SET normalized_phone='',needs_review=FALSE,updated_at=? WHERE customer_profile_id=?",now(),pid);
         }
         if(d.update("UPDATE customer_contact SET phone_status=?,contact_note=?,updated_at=? WHERE customer_profile_id=?",status,note,now(),pid)==0)
             d.update("INSERT INTO customer_contact VALUES(?,?,?,?)",pid,status,note,now());
@@ -54,6 +59,7 @@ final class CustomerRecords {
         return List.copyOf(result);
     }
     void validateImport(Map<String,Object> row,Set<String> unique){
+        preparePhone(row);
         String phone=text(row,"phone",0,20),external=text(row,"externalId",0,80);
         state(phone,text(row,"phoneStatus",0,16));text(row,"contactNote",0,300);
         if(phone.isBlank()&&external.isBlank())throw error(400,"无手机号会员必须填写唯一原档案编号 externalId。");
@@ -89,12 +95,30 @@ final class CustomerRecords {
             contact(pid,phone,state(phone,str(row,"phoneStatus")),text(row,"contactNote",0,300));
         if(d.count("SELECT COUNT(*) FROM store_customer WHERE store_id=? AND customer_profile_id=?",store,pid)==0)
             d.update("INSERT INTO store_customer VALUES(?,?,?,?,?)",store,pid,"","IMPORT",null);
-        CustomerProfiles.source(d,pid,"IMPORT");return pid;
+        savePhoneEvidence(pid,row);CustomerProfiles.source(d,pid,"IMPORT");return pid;
+    }
+    static void preparePhone(Map<String,Object> row){
+        if(row.containsKey("_originalPhone"))return;
+        String raw=text(row,"phone",0,100);var parsed=MemberPhone.parse(raw);
+        if(!raw.isBlank()&&!parsed.valid())throw error(400,"联系电话格式无法可靠识别，请保留原档案编号并先核实号码。");
+        if(parsed.review()){
+            if(str(row,"externalId").isBlank())throw error(400,"带感叹号的历史号码须填写唯一 externalId，按待核实档案保留，不能自动认领。");
+            row.put("phone","");row.put("phoneStatus","UNKNOWN");
+        }else row.put("phone",parsed.normalized());
+        row.put("_originalPhone",raw);row.put("_normalizedPhone",parsed.normalized());row.put("_phoneNeedsReview",parsed.review());
+    }
+    void savePhoneEvidence(String pid,Map<String,Object> row){
+        String raw=str(row,"_originalPhone");if(raw.isBlank())return;
+        if(d.update("UPDATE customer_match_phone SET original_phone=?,normalized_phone=?,needs_review=?,updated_at=? WHERE customer_profile_id=?",raw,str(row,"_normalizedPhone"),bool(row,"_phoneNeedsReview"),now(),pid)==0)
+            d.update("INSERT INTO customer_match_phone VALUES(?,?,?,?,?)",pid,raw,str(row,"_normalizedPhone"),bool(row,"_phoneNeedsReview"),now());
     }
     Map<String,Object> create(Admin actor,Map<String,Object> input){
         AdminService.hq(actor);actor.require("customers:master");
+        MemberMatching.lock(d);
         CustomerProfiles.checkFields(input,Set.of("name","phone","phoneStatus","contactNote","storeId","originalStoreId","memberVerified","memberGrade","sharedNote","requestKey"));
-        String name=CustomerProfiles.customerName(input),phone=text(input,"phone",0,20),status=state(phone,text(input,"phoneStatus",0,16));
+        String name=CustomerProfiles.customerName(input),phone=text(input,"phone",0,100);
+        var formatted=MemberPhone.parse(phone);if(!phone.isBlank()&&(!formatted.valid()||formatted.review()))throw error(400,"请先核实完整联系电话；带感叹号资料请按历史档案导入待核实。");
+        phone=formatted.normalized();String status=state(phone,text(input,"phoneStatus",0,16));
         String note=text(input,"contactNote",0,300),store=text(input,"storeId",1,64),grade=text(input,"memberGrade",0,60),shared=text(input,"sharedNote",0,300);
         String home=text(input,"originalStoreId",0,64);if(!home.isBlank())d.one("SELECT id FROM store WHERE id=?",home);
         String key="manual:"+text(input,"requestKey",16,64),hash=CustomerProfiles.digest(d.stringify(new TreeMap<>(input)));

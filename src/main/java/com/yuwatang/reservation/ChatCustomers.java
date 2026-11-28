@@ -11,10 +11,12 @@ class ChatCustomers {
     final Data d;
     ChatCustomers(Data d){this.d=d;}
     Map<String,Object> find(String openid){
-        var rows=d.rows("SELECT a.display_name,a.phone_verified_at,a.profile_consent_at,p.id profile_id,p.phone,p.member_verified,p.member_grade FROM customer_identity i JOIN customer_account a ON a.identity_id=i.id JOIN customer_profile p ON p.id=a.customer_profile_id WHERE i.openid=?",openid);
+        var rows=d.rows("SELECT a.display_name,a.phone_verified_at,a.authorized_phone,a.profile_consent_at,p.id profile_id,p.phone,p.member_verified,p.member_grade FROM customer_identity i JOIN customer_account a ON a.identity_id=i.id LEFT JOIN customer_profile p ON p.id=a.customer_profile_id WHERE i.openid=?",openid);
         if(rows.isEmpty())return Map.of();
         var row=rows.get(0);
-        if(str(row,"displayName").isBlank()||str(row,"phone").isBlank()||str(row,"phoneVerifiedAt").isBlank()||str(row,"profileConsentAt").isBlank())return Map.of();
+        String authorized=MemberPhone.authorized(row);
+        if(str(row,"displayName").isBlank()||authorized.isBlank()||str(row,"profileConsentAt").isBlank())return Map.of();
+        row.put("phone",authorized);
         return row;
     }
     String require(String identity){

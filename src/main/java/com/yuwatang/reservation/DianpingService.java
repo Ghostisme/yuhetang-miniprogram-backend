@@ -108,7 +108,7 @@ class DianpingService implements DianpingPort {
     /** Whole-file validation precedes all writes; repeats are harmless and stale updates fail closed. */
     @Override @Transactional(isolation=Isolation.READ_COMMITTED)
     public Map<String,Object> ingest(Admin actor,Kind kind,List<Map<String,Object>> input,boolean commit,Source source){
-        actor.require("imports:write");AdminService.hq(actor);if(commit)catalog.bookingLock();
+        actor.require("imports:write");AdminService.hq(actor);if(commit){MemberMatching.lock(d);catalog.bookingLock();}
         if(input.size()>5000)throw error(400,"单次最多5000条资料。");
         List<String> errors=new ArrayList<>();List<Map<String,Object>> rows=new ArrayList<>();Set<List<String>> keys=new HashSet<>(),customerIds=new HashSet<>();
         int created=0,updated=0,skipped=0;
@@ -165,7 +165,7 @@ class DianpingService implements DianpingPort {
     }
     Map<String,Object> slots(Admin actor,String id,String date){actor.require("appointments:write");var row=order(actor,id);return catalog.slots(str(row,"storeId"),date);}
     @Transactional public Map<String,Object> convert(Admin actor,String id,Map<String,Object> in){
-        actor.require("appointments:write");catalog.bookingLock();var row=order(actor,id);
+        actor.require("appointments:write");MemberMatching.lock(d);catalog.bookingLock();var row=order(actor,id);
         if(!str(row,"appointmentId").isEmpty())return bookings.view(bookings.get(str(row,"appointmentId")),true);
         if(integer(in,"revision",-1)!=integer(row,"revision",0))throw error(409,"点评订单已更新，请刷新后确认。");
         if(!Set.of("PAID","BOOKED").contains(str(row,"orderStatus")))throw error(409,"仅已付款或已预约的点评订单可以确认新预约。");
