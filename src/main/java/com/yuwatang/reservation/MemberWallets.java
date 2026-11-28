@@ -13,8 +13,8 @@ import static com.yuwatang.reservation.Data.*;
 @Service
 class MemberWallets {
     static final long MAX_FEN=999_999_999L;
-    final Data d; final TransactionTemplate tx; final Ku52MemberSync sync;
-    MemberWallets(Data d,PlatformTransactionManager tm,Ku52MemberSync sync){this.d=d;this.sync=sync;tx=new TransactionTemplate(tm);tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);}
+    final Data d; final TransactionTemplate tx; final Ku52MemberSync sync; final MemberDataSource source;
+    MemberWallets(Data d,PlatformTransactionManager tm,Ku52MemberSync sync,MemberDataSource source){this.d=d;this.sync=sync;this.source=source;tx=new TransactionTemplate(tm);tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);}
     static long fen(Map<String,?> in,boolean zero){
         String value=text(in,"amount",1,16);
         if(!value.matches("(?:0|[1-9][0-9]{0,7})(?:\\.[0-9]{1,2})?"))throw error(400,"金额请填写最多两位小数的人民币元。");
@@ -34,15 +34,18 @@ class MemberWallets {
     }
     Map<String,Object> lookup(String pid,String store,boolean internal){
         boolean member=bool(d.one("SELECT member_verified FROM customer_profile WHERE id=?",pid),"memberVerified");
-        var accounts=new ArrayList<>(accounts(pid,store,internal));accounts.addAll(sync.accounts(pid,store));boolean known=!accounts.isEmpty();
+        var accounts=new ArrayList<>(source.ku52()?sync.accounts(pid,store,true):accounts(pid,store,internal));
+        if(!source.ku52())accounts.addAll(sync.accounts(pid,store));var syncInfo=sync.status(pid);
+        boolean known=!accounts.isEmpty()||(source.ku52()&&"READY".equals(str(syncInfo,"state"))&&!str(syncInfo,"lastSuccess").isBlank());
         Map<String,Object> result=new LinkedHashMap<>();
         result.put("accounts",accounts);result.put("asOf",now());result.put("currency","CNY");
-        result.put("lookupStatus",known?"AVAILABLE":member?"MIGRATION_PENDING":"MEMBERSHIP_PENDING");
+        result.put("lookupStatus",known?"AVAILABLE":source.ku52()?"SOURCE_PENDING":member?"MIGRATION_PENDING":"MEMBERSHIP_PENDING");
         result.put("memberVerified",member);result.put("balanceKnown",known);
         // A phone-linked profile is not proof of membership or of a zero balance.
         // During gradual migration, the sum covers only the accounts already imported.
-        result.put("balanceScope",accounts.stream().anyMatch(w->"KU52".equals(str(w,"source")))?"LOCAL_AND_SOURCE_CARDS":"MIGRATED_ACCOUNTS_ONLY");
-        result.put("sourceSync",sync.status(pid));
+        result.put("balanceScope",source.ku52()?"KU52_ONLY":accounts.stream().anyMatch(w->"KU52".equals(str(w,"source")))?"LOCAL_AND_SOURCE_CARDS":"MIGRATED_ACCOUNTS_ONLY");
+        result.putAll(source.info());
+        result.put("sourceSync",syncInfo);
         result.put("totalFen",known?accounts.stream().mapToLong(w->number(w,"balanceFen")).sum():null);
         return result;
     }
@@ -52,8 +55,8 @@ class MemberWallets {
     Map<String,Object> admin(Admin a,String customer,String store){
         a.require("wallets:read");if(!a.hq())store=a.storeId();else if(!store.isBlank())d.one("SELECT id FROM store WHERE id=?",store);
         d.one("SELECT id FROM customer_profile WHERE id=?",customer);
-        if(!a.hq()&&d.count("SELECT COUNT(*) FROM store_customer WHERE customer_profile_id=? AND store_id=?",customer,store)==0&&d.count("SELECT COUNT(*) FROM member_wallet WHERE customer_profile_id=? AND store_id=?",customer,store)==0)throw error(404,"记录不存在或不在您的权限范围内。");
-        return lookup(customer,store,true);
+        if(!a.hq()&&d.count("SELECT COUNT(*) FROM store_customer WHERE customer_profile_id=? AND store_id=?",customer,store)==0&&d.count("SELECT COUNT(*) FROM member_wallet WHERE customer_profile_id=? AND store_id=?",customer,store)==0&&d.count("SELECT COUNT(*) FROM ku52_member_card WHERE customer_profile_id=? AND store_id=?",customer,store)==0)throw error(404,"记录不存在或不在您的权限范围内。");
+        if(source.ku52())sync.touch(customer);return lookup(customer,store,true);
     }
     Map<String,Object> ledger(String wallet,int page,boolean internal){
         if(page<1||page>100000)throw error(400,"流水页码不正确。");
@@ -64,10 +67,12 @@ class MemberWallets {
     Map<String,Object> ownLedger(String identity,String wallet,int page){
         var profile=verified(identity);
         if(wallet.startsWith("ku52-")){d.one("SELECT id FROM ku52_member_card WHERE id=? AND customer_profile_id=?",wallet,profile.get("customerProfileId"));return Map.of("items",List.of(),"total",0,"page",page,"pageSize",20,"readOnlySource",true);}
+        source.requireLocal();
         d.one("SELECT id FROM member_wallet WHERE id=? AND customer_profile_id=?",wallet,profile.get("customerProfileId"));return ledger(wallet,page,false);
     }
     Map<String,Object> adminLedger(Admin a,String wallet,int page){
         a.require("wallets:read");if(wallet.startsWith("ku52-")){var c=d.one("SELECT store_id FROM ku52_member_card WHERE id=?",wallet);a.store(str(c,"storeId"));return Map.of("items",List.of(),"total",0,"page",page,"pageSize",20,"readOnlySource",true);}
+        source.requireLocal();
         var w=d.one("SELECT * FROM member_wallet WHERE id=?",wallet);a.store(str(w,"storeId"));return ledger(wallet,page,true);
     }
     String fingerprint(String action,Map<String,Object> in){var input=new TreeMap<>(in);input.remove("requestKey");return CustomerProfiles.digest(action+":"+d.stringify(input));}
@@ -78,6 +83,7 @@ class MemberWallets {
     }
     Map<String,Object> open(Admin a,String customer,Map<String,Object> in){
         a.require("wallets:opening");if(!a.hq())throw error(403,"期初余额仅限总部核对后录入。");
+        source.requireLocal();
         CustomerProfiles.checkFields(in,Set.of("storeId","externalAccount","label","amount","asOf","referenceNo","note","requestKey"));
         String store=text(in,"storeId",1,64),external=text(in,"externalAccount",1,100),label=text(in,"label",1,80);
         long amount=fen(in,true);String reference=text(in,"referenceNo",1,100),note=text(in,"note",1,300),key=text(in,"requestKey",16,80);
@@ -97,7 +103,7 @@ class MemberWallets {
         });
     }
     Map<String,Object> post(Admin a,String wallet,Map<String,Object> in){
-        a.require("wallets:write");CustomerProfiles.checkFields(in,Set.of("kind","amount","version","referenceNo","note","requestKey","reversalOf","projectName","publicNote"));
+        a.require("wallets:write");source.requireLocal();CustomerProfiles.checkFields(in,Set.of("kind","amount","version","referenceNo","note","requestKey","reversalOf","projectName","publicNote"));
         String kind=text(in,"kind",1,16),key=text(in,"requestKey",16,80),reference=text(in,"referenceNo",1,100),note=text(in,"note",1,300);
         if(!Set.of("RECHARGE","CONSUME","REVERSAL").contains(kind))throw error(400,"流水类型不正确。");
         String project=text(in,"projectName",0,120),publicNote=text(in,"publicNote",0,300);

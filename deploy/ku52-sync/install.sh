@@ -22,4 +22,4 @@ fi
 install -m 0644 "$YHT_SYNC_SOURCE/yuhetang-ku52-sync.service" /etc/systemd/system/yuhetang-ku52-sync.service
 install -m 0644 "$YHT_SYNC_SOURCE/yuhetang-ku52-sync.timer" /etc/systemd/system/yuhetang-ku52-sync.timer
 systemctl daemon-reload
-echo 'INSTALLED: timer is not enabled yet. Open the wallet/consumption page using a verified customer, then run the one-shot and inspect its result as described in README.md.'
+echo 'INSTALLED: run the one-shot and enable the timer as described in README.md. Existing customers with phone numbers are queued automatically; no page visit is required.'

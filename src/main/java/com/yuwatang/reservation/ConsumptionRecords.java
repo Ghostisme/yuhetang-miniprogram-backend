@@ -34,6 +34,13 @@ class ConsumptionRecords {
           AND NOT EXISTS(SELECT 1 FROM member_wallet_entry e JOIN member_wallet w ON w.id=e.wallet_id WHERE w.customer_profile_id=k.customer_profile_id AND w.store_id=k.store_id AND e.kind='CONSUME' AND e.reference_no=k.reference_no)
         """;
     static final String PUBLIC_FIELDS="id,store_id,store_name,source,project_name,paid_fen,business_at,reference_no,public_note,account_label,balance_after_fen,status,version";
+    static final String SOURCE_RECORDS="""
+        SELECT k.id,k.customer_profile_id,k.store_id,s.name store_name,'KU52' source,
+          k.project_name,k.paid_fen,k.business_at,k.reference_no,'' public_note,'' account_label,
+          NULL balance_after_fen,k.status,1 version
+        FROM ku52_consumption_record k JOIN store s ON s.id=k.store_id
+        """;
+    String records(){return wallets.source.ku52()?SOURCE_RECORDS:RECORDS;}
     String ownProfile(String identity){return str(wallets.verified(identity),"customerProfileId");}
     String adminStore(Admin actor,String customer,String store){
         // Reuse wallet permissions and the existing customer/store visibility boundary.
@@ -42,7 +49,7 @@ class ConsumptionRecords {
     Map<String,Object> own(String identity,String store,String from,String to,int page){String pid=ownProfile(identity);wallets.sync.touch(pid);return list(pid,store,from,to,page,false);}
     Map<String,Object> admin(Admin actor,String customer,String store,String from,String to,int page){return list(customer,adminStore(actor,customer,store),from,to,page,!actor.hq());}
     Map<String,Object> detail(String identity,String record){
-        return d.one("SELECT "+PUBLIC_FIELDS+" FROM ("+RECORDS+") c WHERE c.customer_profile_id=? AND c.id=?",ownProfile(identity),record);
+        return d.one("SELECT "+PUBLIC_FIELDS+" FROM ("+records()+") c WHERE c.customer_profile_id=? AND c.id=?",ownProfile(identity),record);
     }
     Map<String,Object> list(String customer,String store,String from,String to,int page,boolean restrictStores){
         if(page<1||page>100000)throw error(400,"消费记录页码不正确。");
@@ -51,12 +58,14 @@ class ConsumptionRecords {
         if(!store.isBlank()){filter+=" AND c.store_id=?";args.add(store);}
         if(start!=null){filter+=" AND c.business_at>=?";args.add(start+"T00:00:00");}
         if(end!=null){filter+=" AND c.business_at<?";args.add(end.plusDays(1)+"T00:00:00");}
-        int total=d.count("SELECT COUNT(*) FROM ("+RECORDS+") c"+filter,args.toArray());
+        int total=d.count("SELECT COUNT(*) FROM ("+records()+") c"+filter,args.toArray());
         args.add((page-1)*20);
-        var rows=d.rows("SELECT "+PUBLIC_FIELDS+" FROM ("+RECORDS+") c"+filter+" ORDER BY c.business_at DESC,c.id DESC LIMIT 20 OFFSET ?",args.toArray());
+        var rows=d.rows("SELECT "+PUBLIC_FIELDS+" FROM ("+records()+") c"+filter+" ORDER BY c.business_at DESC,c.id DESC LIMIT 20 OFFSET ?",args.toArray());
         var stores=d.rows("SELECT DISTINCT s.id,s.name FROM store s WHERE EXISTS(SELECT 1 FROM member_wallet w WHERE w.store_id=s.id AND w.customer_profile_id=?) OR EXISTS(SELECT 1 FROM customer_consumption_history h WHERE h.store_id=s.id AND h.customer_profile_id=?) OR EXISTS(SELECT 1 FROM ku52_consumption_record k WHERE k.store_id=s.id AND k.customer_profile_id=?) ORDER BY s.name",customer,customer,customer);
+        if(wallets.source.ku52())stores=d.rows("SELECT DISTINCT s.id,s.name FROM store s JOIN ku52_consumption_record k ON k.store_id=s.id WHERE k.customer_profile_id=? ORDER BY s.name",customer);
         if(restrictStores)stores.removeIf(row->!store.equals(str(row,"id")));
-        var result=new LinkedHashMap<String,Object>(Map.of("items",rows,"total",total,"page",page,"pageSize",20,"stores",stores,"asOf",now(),"historyComplete",false,"scope","RECORDED_ONLY"));result.put("sourceSync",wallets.sync.status(customer));return result;
+        var sync=wallets.sync.status(customer);
+        var result=new LinkedHashMap<String,Object>(Map.of("items",rows,"total",total,"page",page,"pageSize",20,"stores",stores,"asOf",now(),"historyComplete",bool(sync,"historyComplete"),"scope",wallets.source.ku52()?"KU52_ONLY":"RECORDED_ONLY"));result.put("sourceSync",sync);result.putAll(wallets.source.info());return result;
     }
     static LocalDate date(String value){
         if(value.isBlank())return null;
@@ -64,6 +73,7 @@ class ConsumptionRecords {
     }
     Map<String,Object> legacy(Admin actor,String customer,Map<String,Object> in){
         actor.require("wallets:write");
+        wallets.source.requireLocal();
         CustomerProfiles.checkFields(in,Set.of("storeId","projectName","amount","businessAt","referenceNo","publicNote","requestKey"));
         String store=text(in,"storeId",1,64),project=text(in,"projectName",1,120),reference=text(in,"referenceNo",1,100),note=text(in,"publicNote",0,300),key=text(in,"requestKey",16,80);
         actor.store(store);adminStore(actor,customer,store);
@@ -86,7 +96,7 @@ class ConsumptionRecords {
         });
     }
     Map<String,Object> voidLegacy(Admin actor,String record,Map<String,Object> in){
-        actor.require("wallets:write");CustomerProfiles.checkFields(in,Set.of("version","reason"));String reason=text(in,"reason",1,300);int version=integer(in,"version",-1);
+        actor.require("wallets:write");wallets.source.requireLocal();CustomerProfiles.checkFields(in,Set.of("version","reason"));String reason=text(in,"reason",1,300);int version=integer(in,"version",-1);
         return wallets.tx.execute(status->{
             var old=d.one("SELECT * FROM customer_consumption_history WHERE id=? FOR UPDATE",record);actor.store(str(old,"storeId"));
             if("VOIDED".equals(str(old,"status")))return Map.of("saved",true,"replayed",true);

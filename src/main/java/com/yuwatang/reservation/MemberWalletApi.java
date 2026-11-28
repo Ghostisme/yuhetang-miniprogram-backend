@@ -18,4 +18,8 @@ class MemberWalletApi {
     Map<String,Object> ledger(HttpServletRequest r,@PathVariable String id,@RequestParam(defaultValue="1")int page){return wallets.adminLedger(auth.admin(r),id,page);}
     @PostMapping("/api/admin/wallets/{id}/entries") @Permit("wallets:write")
     Map<String,Object> post(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){return wallets.post(auth.admin(r),id,in);}
+    @PostMapping("/api/admin/customers/{id}/member-source/refresh") @Permit("wallets:read")
+    Map<String,Object> refreshSource(HttpServletRequest r,@PathVariable String id){wallets.admin(auth.admin(r),id,"");return wallets.sync.requestRefresh(id);}
+    @PostMapping("/api/me/member-source/refresh")
+    Map<String,Object> refreshOwnSource(HttpServletRequest r){var profile=wallets.verified(auth.customer(r));return wallets.sync.requestRefresh(com.yuwatang.reservation.Data.str(profile,"customerProfileId"));}
 }

@@ -4,7 +4,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.*;
 import java.util.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -13,40 +16,107 @@ import static com.yuwatang.reservation.Data.*;
 /** Scheduled worker inbox and read-only source snapshots, independent of customer date filters. */
 @Service
 class Ku52MemberSync {
-    final Data d; final TransactionTemplate tx; final String token; final int interval;
-    Ku52MemberSync(Data d, PlatformTransactionManager tm,
+    private static final Logger log=LoggerFactory.getLogger(Ku52MemberSync.class);
+    private static final String[] LOCKS={"ku52-worker-claim","ku52-snapshot"};
+    final Data d; final TransactionTemplate tx; final String token; final int interval=86400;
+    final MemberDataSource source; final LocalTime dailyTime; final int retrySeconds;
+    Ku52MemberSync(Data d, PlatformTransactionManager tm, MemberDataSource source,
         @Value("${app.ku52.sync-token:}") String token,
-        @Value("${app.ku52.interval-seconds:300}") int interval) {
-        this.d=d;this.tx=new TransactionTemplate(tm);this.token=token;this.interval=Math.max(60,interval);
+        @Value("${app.ku52.daily-time:03:00}") String dailyTime,
+        @Value("${app.ku52.retry-seconds:300}") int retrySeconds) {
+        this.d=d;this.tx=new TransactionTemplate(tm);this.source=source;this.token=token;
+        this.dailyTime=LocalTime.parse(dailyTime);this.retrySeconds=Math.max(60,Math.min(3600,retrySeconds));
     }
     boolean enabled(){return token.length()>=32;}
     void authorize(String value){
         if(!enabled()||value==null||!MessageDigest.isEqual(token.getBytes(StandardCharsets.UTF_8),value.getBytes(StandardCharsets.UTF_8)))throw error(403,"同步凭证无效。");
     }
+    /** Persist missing jobs independently of all page reads, including newly imported customers. */
+    @Scheduled(fixedDelayString="${app.ku52.scan-delay-ms:60000}",initialDelayString="${app.ku52.scan-initial-delay-ms:10000}")
+    void scanCustomers(){
+        if(!enabled()||!source.ku52())return;
+        try{enqueueCustomers();}catch(RuntimeException e){log.warn("KU52 automatic queue scan failed; next scan will retry ({})",e.getClass().getSimpleName());}
+    }
+    int enqueueCustomers(){
+        if(!enabled()||!source.ku52())return 0;
+        return tx.execute(status->{
+            new BookingLocks(d).acquire(LOCKS);
+            // Bounded scans avoid a long transaction during a large import. Each scan resumes
+            // with profiles that have no job; existing leases and successful snapshots stay intact.
+            var customers=d.rows("SELECT p.id FROM customer_profile p LEFT JOIN ku52_sync_job j ON j.customer_profile_id=p.id WHERE j.customer_profile_id IS NULL AND p.phone IS NOT NULL AND p.phone<>'' ORDER BY p.id LIMIT 500");
+            for(var customer:customers)insertJob(str(customer,"id"));
+            return customers.size();
+        });
+    }
+    void insertJob(String customer){
+        d.update("INSERT INTO ku52_sync_job VALUES(?,?,?,?,?,?,?,?,?,?)",customer,"WAITING",0,0,"","","","",null,false);
+    }
+    Instant nextDaily(Instant after){
+        var local=after.atZone(ZONE);var next=local.toLocalDate().atTime(dailyTime).atZone(ZONE);
+        if(!next.toInstant().isAfter(after))next=next.plusDays(1);
+        return next.toInstant();
+    }
+    Map<String,Object> overview(){
+        long epoch=System.currentTimeMillis();
+        return Map.of("enabled",enabled()&&source.ku52(),"schedule","DAILY","dailyTime",dailyTime.toString(),"timezone",ZONE.getId(),
+            "eligible",d.count("SELECT COUNT(*) FROM customer_profile WHERE phone IS NOT NULL AND phone<>''"),
+            "scheduled",d.count("SELECT COUNT(*) FROM ku52_sync_job j JOIN customer_profile p ON p.id=j.customer_profile_id WHERE p.phone IS NOT NULL AND p.phone<>''"),
+            "due",d.count("SELECT COUNT(*) FROM ku52_sync_job j JOIN customer_profile p ON p.id=j.customer_profile_id WHERE p.phone IS NOT NULL AND p.phone<>'' AND j.next_due<=? AND j.lease_until<=?",epoch,epoch),
+            "running",d.count("SELECT COUNT(*) FROM ku52_sync_job WHERE lease_until>?",epoch),
+            "lastSuccessCount",d.count("SELECT COUNT(*) FROM ku52_sync_job WHERE last_success<>''"));
+    }
     void touch(String customer){
         if(!enabled())return;
         tx.executeWithoutResult(status->{
-            new BookingLocks(d).acquire("ku52-job:"+customer);
+            new BookingLocks(d).acquire(LOCKS);
+            if(d.count("SELECT COUNT(*) FROM customer_profile WHERE id=? AND phone IS NOT NULL AND phone<>''",customer)==0)return;
             if(d.count("SELECT COUNT(*) FROM ku52_sync_job WHERE customer_profile_id=?",customer)==0)
-                d.update("INSERT INTO ku52_sync_job VALUES(?,?,?,?,?,?,?,?,?,?)",customer,"WAITING",0,0,"","","","",null,false);
+                insertJob(customer);
+            // A first interactive lookup must not wait behind the entire daily import.
+            // Only untouched jobs are promoted; refresh polling never retries failures
+            // or replaces a live lease / an already successful daily schedule.
+            d.update("UPDATE ku52_sync_job SET next_due=-1 WHERE customer_profile_id=? AND state='WAITING' AND last_attempt='' AND last_success='' AND next_due=0 AND lease_until<=?",customer,System.currentTimeMillis());
         });
     }
     Map<String,Object> status(String customer){
         if(!enabled())return Map.of("enabled",false,"state","NOT_CONFIGURED","intervalSeconds",interval);
-        var rows=d.rows("SELECT state,last_attempt,last_success,last_error,history_complete FROM ku52_sync_job WHERE customer_profile_id=?",customer);
+        if(d.count("SELECT COUNT(*) FROM customer_profile WHERE id=? AND phone IS NOT NULL AND phone<>''",customer)==0)return Map.of("enabled",true,"state","PHONE_REQUIRED","intervalSeconds",interval,"stale",true);
+        var rows=d.rows("SELECT state,last_attempt,last_success,last_error,history_complete,next_due FROM ku52_sync_job WHERE customer_profile_id=?",customer);
         var result=new LinkedHashMap<String,Object>();if(!rows.isEmpty())result.putAll(rows.get(0));else result.put("state","WAITING");
         result.put("enabled",true);result.put("intervalSeconds",interval);
+        result.put("automatic",source.ku52());result.put("schedule","DAILY");result.put("dailyTime",dailyTime.toString());result.put("timezone",ZONE.getId());
+        if(result.remove("nextDue") instanceof Number due){
+            result.put("priorityQueued",due.longValue()<0&&!"SYNCING".equals(str(result,"state")));
+            if(due.longValue()>0)result.put("nextSyncAt",Instant.ofEpochMilli(due.longValue()).atZone(ZONE).toOffsetDateTime().toString());
+        }
         String last=str(result,"lastSuccess");result.put("stale",last.isBlank()||OffsetDateTime.parse(last).plusSeconds(interval*2L).isBefore(OffsetDateTime.now(ZONE)));
         return result;
     }
+    Map<String,Object> requestRefresh(String customer){
+        touch(customer);
+        if(!enabled())return status(customer);
+        tx.executeWithoutResult(status->{
+            new BookingLocks(d).acquire(LOCKS);
+            var rows=d.rows("SELECT lease_until,last_attempt FROM ku52_sync_job WHERE customer_profile_id=?",customer);
+            if(rows.isEmpty())return;
+            var row=rows.get(0);String attempted=str(row,"lastAttempt");
+            if(((Number)row.get("leaseUntil")).longValue()>System.currentTimeMillis())return;
+            // Repeated refresh clicks must not hammer the upstream account or starve other customers.
+            if(!attempted.isBlank()&&OffsetDateTime.parse(attempted).plusSeconds(30).isAfter(OffsetDateTime.now(ZONE)))return;
+            d.update("UPDATE ku52_sync_job SET next_due=-1 WHERE customer_profile_id=?",customer);
+        });
+        return status(customer);
+    }
     Map<String,Object> claim(){
+        enqueueCustomers();
         return tx.execute(status->{
-            new BookingLocks(d).acquire("ku52-worker-claim");
+            new BookingLocks(d).acquire(LOCKS);
             long epoch=System.currentTimeMillis();
-            var candidates=d.rows("SELECT j.customer_profile_id,p.phone,p.external_id FROM ku52_sync_job j JOIN customer_profile p ON p.id=j.customer_profile_id WHERE j.next_due<=? AND j.lease_until<=? AND EXISTS(SELECT 1 FROM customer_account a WHERE a.customer_profile_id=p.id AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>'') ORDER BY j.next_due,j.customer_profile_id LIMIT 1",epoch,epoch);
+            // Daily due times survive restarts. A stopped worker catches up automatically,
+            // and imported customers do not need a page visit or WeChat login to enter the queue.
+            var candidates=d.rows("SELECT j.customer_profile_id,p.phone,p.external_id FROM ku52_sync_job j JOIN customer_profile p ON p.id=j.customer_profile_id WHERE j.next_due<=? AND j.lease_until<=? AND p.phone IS NOT NULL AND p.phone<>'' ORDER BY j.next_due,j.customer_profile_id LIMIT 1",epoch,epoch);
             if(candidates.isEmpty())return Map.of("job",Map.of());
             var row=candidates.get(0);String customer=str(row,"customerProfileId"),lease=id();
-            new BookingLocks(d).acquire("ku52-job:"+customer);
             d.update("UPDATE ku52_sync_job SET state='SYNCING',lease_until=?,lease_token=?,last_attempt=? WHERE customer_profile_id=?",epoch+900_000L,lease,now(),customer);
             row.put("leaseToken",lease);return Map.of("job",row);
         });
@@ -65,11 +135,12 @@ class Ku52MemberSync {
         String customer=text(in,"customerProfileId",1,64),lease=text(in,"leaseToken",1,64),state=text(in,"state",1,24);
         if(!Set.of("READY","NO_MATCH","LOGIN_REQUIRED","ERROR").contains(state))throw error(400,"同步状态不正确。");
         return tx.execute(status->{
-            new BookingLocks(d).acquire("ku52-job:"+customer,"ku52-snapshot");
+            new BookingLocks(d).acquire(LOCKS);
             var job=d.one("SELECT * FROM ku52_sync_job WHERE customer_profile_id=? FOR UPDATE",customer);
             if(!lease.equals(str(job,"leaseToken"))||((Number)job.get("leaseUntil")).longValue()<System.currentTimeMillis())throw error(409,"同步任务租约已失效，请重新领取。");
             if(!state.equals("READY")){
-                d.update("UPDATE ku52_sync_job SET state=?,next_due=?,lease_until=0,lease_token='',last_error=? WHERE customer_profile_id=?",state,System.currentTimeMillis()+interval*1000L,state,customer);
+                long due=state.equals("NO_MATCH")?nextDaily(Instant.now()).toEpochMilli():System.currentTimeMillis()+(state.equals("LOGIN_REQUIRED")?Math.max(1800,retrySeconds):retrySeconds)*1000L;
+                d.update("UPDATE ku52_sync_job SET state=?,next_due=?,lease_until=0,lease_token='',last_error=? WHERE customer_profile_id=?",state,due,state,customer);
                 return Map.of("state",state,"preserved",true);
             }
             var profile=d.one("SELECT phone FROM customer_profile WHERE id=?",customer);
@@ -103,12 +174,13 @@ class Ku52MemberSync {
                 d.update("INSERT INTO ku52_consumption_record VALUES(?,?,?,?,?,?,?,?,?,?)",oid,customer,key,store,ref,text(order,"projectName",1,120),amount(order,"paidFen"),business,os,at);
             }
             // Missing source orders do not imply deletion. Retain previous pages and immutable local ledgers.
-            d.update("UPDATE ku52_sync_job SET state='READY',next_due=?,lease_until=0,lease_token='',last_success=?,last_error='',source_total_fen=?,history_complete=? WHERE customer_profile_id=?",System.currentTimeMillis()+interval*1000L,at,total,bool(in,"historyComplete"),customer);
+            d.update("UPDATE ku52_sync_job SET state='READY',next_due=?,lease_until=0,lease_token='',last_success=?,last_error='',source_total_fen=?,history_complete=? WHERE customer_profile_id=?",nextDaily(Instant.now()).toEpochMilli(),at,total,bool(in,"historyComplete"),customer);
             return Map.of("state","READY","cards",cards.size(),"orders",orders.size());
         });
     }
-    List<Map<String,Object>> accounts(String customer,String store){
+    List<Map<String,Object>> accounts(String customer,String store){return accounts(customer,store,false);}
+    List<Map<String,Object>> accounts(String customer,String store,boolean sourceOnly){
         var args=store.isBlank()?new Object[]{customer}:new Object[]{customer,store};
-        return d.rows("SELECT c.id,c.store_id,s.name store_name,c.member_number,c.card_number,c.label,c.balance_fen,c.discount,c.validity,c.source_updated_at updated_at,c.source_updated_at opening_as_of,1 version,'KU52' source FROM ku52_member_card c JOIN store s ON s.id=c.store_id WHERE c.customer_profile_id=?"+(store.isBlank()?"":" AND c.store_id=?")+" AND NOT EXISTS(SELECT 1 FROM member_wallet w WHERE w.customer_profile_id=c.customer_profile_id AND w.store_id=c.store_id AND (w.external_account=c.card_number OR w.external_account=c.source_key)) ORDER BY s.name,c.card_number",args);
+        return d.rows("SELECT c.id,c.store_id,s.name store_name,c.member_number,c.card_number,c.label,c.balance_fen,c.discount,c.validity,c.source_updated_at updated_at,c.source_updated_at opening_as_of,1 version,'KU52' source FROM ku52_member_card c JOIN store s ON s.id=c.store_id WHERE c.customer_profile_id=?"+(store.isBlank()?"":" AND c.store_id=?")+(sourceOnly?"":" AND NOT EXISTS(SELECT 1 FROM member_wallet w WHERE w.customer_profile_id=c.customer_profile_id AND w.store_id=c.store_id AND (w.external_account=c.card_number OR w.external_account=c.source_key))")+" ORDER BY s.name,c.card_number",args);
     }
 }

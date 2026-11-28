@@ -5,6 +5,7 @@ the private config/browser session; logs contain counts and states only.
 """
 from __future__ import annotations
 import argparse
+from time import monotonic
 import asyncio
 from contextlib import suppress
 from datetime import datetime, timezone, timedelta
@@ -185,10 +186,14 @@ def load_config(path):
     return config
 
 
-async def run(config, max_jobs):
+async def run(config, max_jobs, max_run_seconds=600):
     from ku52_export import NeedsLogin, AccessStopped
     completed = 0
+    deadline = monotonic() + max_run_seconds
     for _ in range(max_jobs):
+        if monotonic() >= deadline:
+            print('BATCH_PAUSED jobs=' + str(completed) + '; remaining jobs continue automatically', flush=True)
+            break
         job = api(config, 'claim', {}).get('job')
         if not job:
             print('IDLE' if not completed else 'DONE jobs=' + str(completed), flush=True)
@@ -216,15 +221,23 @@ async def run(config, max_jobs):
         print('SYNC state=' + outcome['state'] + ' cards=' + str(outcome.get('cards', 0)) + ' orders=' + str(outcome.get('orders', 0)), flush=True)
         if data['state'] in ('LOGIN_REQUIRED', 'ERROR'):
             break
+    print('BATCH_DONE jobs=' + str(completed), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('--max-jobs', type=int, default=2)
+    parser.add_argument('--max-jobs', type=int, default=10)
+    parser.add_argument('--max-run-seconds', type=int, default=600)
+    parser.add_argument('--status', action='store_true', help='Show automatic schedule and queue counts without collecting source data')
     args = parser.parse_args()
     if not 1 <= args.max_jobs <= 10:
         parser.error('max-jobs must be 1..10')
+    if not 60 <= args.max_run_seconds <= 600:
+        parser.error('max-run-seconds must be 60..600')
+    if args.status:
+        print(json.dumps(api(load_config(args.config.resolve()), 'status', {}), ensure_ascii=False))
+        return
     # A systemd oneshot already excludes overlap. This lock also protects manual/Windows runs.
     lock = args.config.resolve().with_suffix('.lock')
     try:
@@ -240,7 +253,7 @@ def main():
         print('ALREADY_RUNNING', flush=True)
         return
     try:
-        asyncio.run(run(load_config(args.config.resolve()), args.max_jobs))
+        asyncio.run(run(load_config(args.config.resolve()), args.max_jobs, args.max_run_seconds))
     except Exception as exc:
         print('STOP type=' + type(exc).__name__ + ((' code=' + str(exc)) if isinstance(exc, SnapshotError) else ''), flush=True)
         raise SystemExit(1) from None

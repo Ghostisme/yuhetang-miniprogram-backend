@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/yuhetang-ku52-sync
-ExecStart=/opt/yuhetang-ku52-sync/.venv/bin/python -B /opt/yuhetang-ku52-sync/worker.py --config /etc/yuhetang-ku52-sync/config.json --max-jobs 2
+ExecStart=/opt/yuhetang-ku52-sync/.venv/bin/python -B /opt/yuhetang-ku52-sync/worker.py --config /etc/yuhetang-ku52-sync/config.json --max-jobs 10 --max-run-seconds 600
 TimeoutStartSec=1500
 UMask=0077
 NoNewPrivileges=true

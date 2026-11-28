@@ -108,6 +108,7 @@ class MemberServiceMessages {
         var bindings=d.rows("SELECT b.customer_profile_id FROM member_service_binding b JOIN customer_account a ON a.identity_id=b.identity_id JOIN customer_profile p ON p.id=a.customer_profile_id WHERE b.app_id=? AND b.openid=? AND b.customer_profile_id=a.customer_profile_id AND b.phone_snapshot=p.phone AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>''",appId,openid);
         if(bindings.isEmpty())return "为保护会员资料，请先进入裕和堂预约小程序，打开“我的预约 → 个人资料 → 会员余额 → 服务号查询”，复制绑定口令并发送到本服务号。绑定后发送“余额”即可查询。";
         String pid=str(bindings.get(0),"customerProfileId");
+        if(wallets.source.ku52())return sourceBalance(pid);
         var accounts=wallets.accounts(pid,"",false);
         if(accounts.isEmpty()){
             boolean member=bool(d.one("SELECT member_verified FROM customer_profile WHERE id=?",pid),"memberVerified");
@@ -119,6 +120,15 @@ class MemberServiceMessages {
         for(int i=0;i<Math.min(accounts.size(),6);i++){var w=accounts.get(i);answer.append(str(w,"storeName")).append(" · ").append(str(w,"label")).append("：¥").append(MemberWallets.yuan(MemberWallets.number(w,"balanceFen"))).append("\n");}
         if(accounts.size()>6)answer.append("其余账户请在小程序中查看。\n");
         return answer.append("仅显示已迁入并核对的账户，其他账户请联系门店核对。\n查询时间：").append(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm").format(ZonedDateTime.now(ZONE))).append("\n余额由门店后台维护，充值和消费明细请在小程序中查看。").toString();
+    }
+    @SuppressWarnings("unchecked") String sourceBalance(String pid){
+        wallets.sync.touch(pid);var lookup=wallets.lookup(pid,"",false);var status=wallets.sync.status(pid);
+        var accounts=(List<Map<String,Object>>)lookup.get("accounts");
+        if(!bool(status,"enabled"))return "会员余额目前以酷鼠为准，酷鼠查询连接尚未配置，请联系门店核实。暂未查到不代表余额为0。";
+        if(accounts.isEmpty())return "READY".equals(str(status,"state"))?"酷鼠最近一次查询未发现可用储值卡。详情请联系门店核实。":"酷鼠会员数据正在查询或暂时不可用，请稍后在小程序查看；暂未查到不代表没有余额。";
+        var answer=new StringBuilder("裕和堂 YU Health · 会员余额（酷鼠）\n");
+        for(int i=0;i<Math.min(accounts.size(),6);i++){var w=accounts.get(i);answer.append(str(w,"storeName")).append(" · ").append(str(w,"label")).append("：¥").append(MemberWallets.yuan(MemberWallets.number(w,"balanceFen"))).append("\n");}
+        return answer.append(accounts.size()>6?"其余卡请在小程序查看。\n":"").append("数据来自酷鼠最近一次成功同步，不是本地独立账本。\n同步时间：").append(str(status,"lastSuccess")).append("\n最新变动请以酷鼠和门店核实结果为准。").toString();
     }
     static String cdata(String value){return "<![CDATA["+value.replace("]]>","]]]]><![CDATA[>")+"]]>";}
     static String textXml(String to,String from,String content){return "<xml><ToUserName>"+cdata(to)+"</ToUserName><FromUserName>"+cdata(from)+"</FromUserName><CreateTime>"+Instant.now().getEpochSecond()+"</CreateTime><MsgType><![CDATA[text]]></MsgType><Content>"+cdata(content)+"</Content></xml>";}

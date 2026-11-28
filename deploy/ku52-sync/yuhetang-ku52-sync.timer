@@ -1,5 +1,5 @@
 [Unit]
-Description=Poll due YU Health member sync jobs every minute
+Description=Process the daily YU Health member sync queue and automatic retries
 
 [Timer]
 OnBootSec=60
