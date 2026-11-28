@@ -1,13 +1,16 @@
 package com.yuwatang.reservation;
 
 import java.nio.charset.StandardCharsets;
+import java.io.ByteArrayOutputStream;
 import java.util.*;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.junit.jupiter.api.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -50,6 +53,64 @@ class CustomerProfileIntegrationTest {
     }
     @SuppressWarnings("unchecked") List<Map<String,Object>> items(Map<String,Object> page){return (List<Map<String,Object>>)page.get("items");}
     void relation(String phone,String source){new TransactionTemplate(tm).execute(status->{new BookingLocks(d).acquire("phone:"+phone);bookings.customerRelation("yuyao","预约称呼",phone,source);return null;});}
+    void importMembers(List<List<String>> rows)throws Exception{
+        try(var book=new XSSFWorkbook();var bytes=new ByteArrayOutputStream()){
+            var sheet=book.createSheet("资料");var headers=FilesApi.HEADERS.get("members");
+            var first=sheet.createRow(0);for(int i=0;i<headers.size();i++)first.createCell(i).setCellValue(headers.get(i));
+            int n=1;for(var values:rows){var row=sheet.createRow(n++);for(int i=0;i<values.size();i++)row.createCell(i).setCellValue(values.get(i));}
+            book.write(bytes);
+            var file=new MockMultipartFile("file","members.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",bytes.toByteArray());
+            var result=request(multipart("/api/admin/imports/members?commit=true").file(file),hq,null,200);
+            assertEquals(rows.size(),integer(result,"imported",-1));
+        }
+    }
+
+    @Test void importedMemberLinksAfterFirstLoginAndPhoneGrantWithoutCopyingTheMasterRecord()throws Exception{
+        importMembers(List.of(List.of("原会员档案","13900003011","yuyao","true","金卡","import-before-login")));
+        String pid=str(d.one("SELECT id FROM customer_profile WHERE phone='13900003011'"),"id");
+        token=str(auth.customerSession("member-import-first-login",false),"token");
+        String firstIdentity=str(d.one("SELECT id FROM customer_identity WHERE openid='member-import-first-login'"),"id");
+        var initial=request(get("/api/me/profile"),token,null,200);
+        assertFalse(bool(initial,"phoneVerified"));assertFalse(bool(initial,"memberVerified"));assertEquals("",initial.get("memberGrade"));
+        request(put("/api/me/profile"),token,Map.of("name","微信称呼","consent",true),200);
+        assertNull(d.one("SELECT customer_profile_id FROM customer_account WHERE identity_id=?",firstIdentity).get("customerProfileId"));
+        var linked=bind("import-first-phone-code","13900003011","微信称呼");
+        assertTrue(bool(linked,"phoneVerified"));assertTrue(bool(linked,"memberVerified"));assertEquals("MEMBER",linked.get("memberStatus"));
+        assertEquals("金卡",linked.get("memberGrade"));assertEquals("yuyao",linked.get("memberStoreId"));
+        assertEquals(pid,d.one("SELECT customer_profile_id FROM customer_account WHERE identity_id=?",firstIdentity).get("customerProfileId"));
+        assertEquals("原会员档案",d.one("SELECT name FROM customer_profile WHERE id=?",pid).get("name"));
+        assertEquals(Set.of("IMPORT","MINIPROGRAM"),new HashSet<>((List<?>)linked.get("sources")));
+        assertEquals(1,d.count("SELECT COUNT(*) FROM customer_profile"));
+    }
+    @Test void importAfterPhoneGrantUpdatesTheLinkedMemberWithoutAnotherGrantOrLogin()throws Exception{
+        var initial=bind("import-after-phone-code","13900003012","微信客户");assertFalse(bool(initial,"memberVerified"));
+        String pid=str(d.one("SELECT customer_profile_id FROM customer_account WHERE identity_id=?",identity),"customerProfileId");
+        Object grantAt=d.one("SELECT phone_verified_at FROM customer_account WHERE identity_id=?",identity).get("phoneVerifiedAt");
+        importMembers(List.of(List.of("已核实原会员","13900003012","yuyao","是","年卡","import-after-login")));
+        var linked=request(get("/api/me/profile"),token,null,200);
+        assertTrue(bool(linked,"phoneVerified"));assertTrue(bool(linked,"memberVerified"));assertEquals("MEMBER",linked.get("memberStatus"));
+        assertEquals("年卡",linked.get("memberGrade"));
+        assertEquals(pid,d.one("SELECT customer_profile_id FROM customer_account WHERE identity_id=?",identity).get("customerProfileId"));
+        assertEquals(grantAt,d.one("SELECT phone_verified_at FROM customer_account WHERE identity_id=?",identity).get("phoneVerifiedAt"));
+        assertEquals(1,d.count("SELECT COUNT(*) FROM customer_profile"));verify(wx,times(1)).phoneNumber("import-after-phone-code");
+    }
+    @Test void importedNonMemberAndBlankMembershipDoNotBecomeMembersJustByLoggingIn()throws Exception{
+        importMembers(List.of(List.of("普通客户","13900003013","yuyao","false","","import-non-member"),List.of("待核实客户","13900003014","yuyao","","","import-unspecified")));
+        var nonMember=bind("import-non-member-code","13900003013","普通客户");
+        assertTrue(bool(nonMember,"phoneVerified"));assertFalse(bool(nonMember,"memberVerified"));assertEquals("NON_MEMBER",nonMember.get("memberStatus"));
+        var unspecified=bind("import-unspecified-code","13900003014","待核实客户");
+        assertTrue(bool(unspecified,"phoneVerified"));assertFalse(bool(unspecified,"memberVerified"));assertEquals("NON_MEMBER",unspecified.get("memberStatus"));
+        assertEquals(2,d.count("SELECT COUNT(*) FROM customer_profile"));
+    }
+    @Test void matchingAnImportedNameAloneNeverClaimsAPhonelessMember()throws Exception{
+        importMembers(List.of(List.of("同名会员","","yuyao","true","原卡","import-no-phone")));
+        String imported=str(d.one("SELECT id FROM customer_profile WHERE external_id='import-no-phone'"),"id");
+        var own=bind("import-same-name-code","13900003015","同名会员");
+        String linked=str(d.one("SELECT customer_profile_id FROM customer_account WHERE identity_id=?",identity),"customerProfileId");
+        assertNotEquals(imported,linked);assertTrue(bool(own,"phoneVerified"));assertFalse(bool(own,"memberVerified"));
+        assertEquals("",own.get("memberGrade"));assertEquals("",own.get("memberStoreId"));
+        assertTrue(bool(d.one("SELECT member_verified FROM customer_profile WHERE id=?",imported),"memberVerified"));
+    }
 
     @Test void loginCreatesAnAccountWithoutInventingPhoneAndHeadquartersCanSeeItBeforeBooking()throws Exception{
         var initial=request(get("/api/me/profile"),token,null,200);
