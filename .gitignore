@@ -30,6 +30,7 @@ target-customer-profile/
 target-appointment-changes/
 backups/
 releases/
+work/
 __pycache__/
 *.pyc
 *.key
