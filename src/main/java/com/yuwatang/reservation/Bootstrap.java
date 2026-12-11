@@ -40,6 +40,7 @@ class Bootstrap implements CommandLineRunner {
         d.update("INSERT INTO app_setting VALUES(?,?)",key,d.stringify(mapping));
     }
     static final String[][] PERMISSIONS={
+        {DesktopAlerts.PERMISSION,"配置 PC 消息提醒（仅超管）","PC 消息提醒"},
         {"wallets:read","查看本店会员余额与流水","会员余额"},{"wallets:write","登记本店会员充值与消费","会员余额"},{"wallets:opening","录入期初余额与冲正（总部）","会员余额"},
         {"payments:read","查看本店结算预留","预约管理"},{"payments:write","维护本店结算预留","预约管理"},
         {"wechat-menu:read","查看服务号菜单（总部）","服务号菜单"},{"wechat-menu:write","编辑服务号菜单草稿（总部）","服务号菜单"},{"wechat-menu:publish","发布服务号菜单（总部）","服务号菜单"},

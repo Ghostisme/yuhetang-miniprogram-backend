@@ -9,8 +9,8 @@ import static com.yuwatang.reservation.Data.*;
 
 @RestController
 class NotificationInbox {
-    final Data d; final AuthService auth; final AdminService admin;
-    NotificationInbox(Data d,AuthService auth,AdminService admin){this.d=d;this.auth=auth;this.admin=admin;}
+    final Data d; final AuthService auth; final AdminService admin;final DesktopAlerts desktop;
+    NotificationInbox(Data d,AuthService auth,AdminService admin,DesktopAlerts desktop){this.d=d;this.auth=auth;this.admin=admin;this.desktop=desktop;}
     String scope(Admin a,String store){return admin.scope(a,store);}
     String where(String store){return " WHERE n.channel='INBOX' AND n.delivery_status='AVAILABLE'"+(store.isEmpty()?"":" AND n.store_id=?");}
     List<Object> args(Admin a,String store){var args=new ArrayList<Object>();args.add(a.id());if(!store.isEmpty())args.add(store);return args;}
@@ -27,7 +27,7 @@ class NotificationInbox {
         String asOf=now();args.add(20);args.add((long)(page-1)*20);
         var items=d.rows("SELECT n.id,n.store_id,n.appointment_id,n.event_type,n.payload_json,n.created_at,rd.read_at"+join+where+" ORDER BY n.created_at DESC,n.id DESC LIMIT ? OFFSET ?",args.toArray());
         for(var item:items){item.put("isRead",item.get("readAt")!=null);item.put("payload",d.object(item.remove("payloadJson")));item.put("eventLabel",NotificationService.EVENTS.getOrDefault(str(item,"eventType"),"预约通知"));}
-        return Map.of("items",items,"total",total,"unreadTotal",unread,"page",page,"asOf",asOf);
+        return Map.of("items",items,"total",total,"unreadTotal",unread,"page",page,"asOf",asOf,"desktopAlerts",desktop.effective());
     }
     @PostMapping("/api/admin/inbox/read") @Permit("notifications:read") @Transactional
     public Map<String,Object> read(HttpServletRequest r,@RequestBody Map<String,Object> in){

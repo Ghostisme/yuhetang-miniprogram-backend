@@ -75,7 +75,9 @@ class ProductionBootstrapTest {
         assertEquals("",str(site,"brandStory"));assertEquals("",str(d.object(site.get("hero")),"image"));
         // This single infrastructure lock row is not an imported customer or business record.
         assertEquals(1,d.count("SELECT COUNT(*) FROM customer_matching_guard WHERE id=1"));
-        Set<String> systemTables=Set.of("flyway_schema_history","permission","app_role","role_permission","app_user","user_role","site_config","app_setting","booking_guard","customer_matching_guard","job_lease","wechat_service_menu","wechat_service_reply_config");
+        assertEquals(1,d.count("SELECT COUNT(*) FROM desktop_notification_config WHERE id='default'"));
+        assertTrue(hq().permissions().contains(DesktopAlerts.PERMISSION));
+        Set<String> systemTables=Set.of("flyway_schema_history","permission","app_role","role_permission","app_user","user_role","site_config","app_setting","booking_guard","customer_matching_guard","job_lease","wechat_service_menu","wechat_service_reply_config","desktop_notification_config");
         for(var row:d.rows("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")){
             String table=str(row,"tableName");if(!systemTables.contains(table))assertEquals(0,d.count("SELECT COUNT(*) FROM "+table),table);
         }

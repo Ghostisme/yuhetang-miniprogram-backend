@@ -28,6 +28,8 @@ target-chat-lifecycle/
 target-client-services/
 target-customer-profile/
 target-appointment-changes/
+target-desktop-alerts/
+target-member-discovery/
 backups/
 releases/
 work/

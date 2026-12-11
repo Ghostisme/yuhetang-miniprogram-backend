@@ -19,6 +19,7 @@ class NotificationChannels {
     @Transactional public Map<String,Object> save(Admin a,Map<String,Object> in){
         String store=text(in,"storeId",1,64);a.store(store);d.one("SELECT id FROM store WHERE id=? FOR UPDATE",store);
         for(String flag:FLAGS)if(!(in.get(flag) instanceof Boolean))throw error(400,"请填写全部通知渠道开关。");
+        if(bool(in,"pcEnabled")!=bool(get(store),"pcEnabled"))DesktopAlerts.requireAdmin(a);
         String phone=str(in,"smsPhone").trim();
         if(!phone.isEmpty()&&!phone.matches("1[3-9]\\d{9}")||bool(in,"smsStaffEnabled")&&phone.isEmpty())throw error(400,"请填写正确的门店短信接收手机号。");
         int revision=integer(in,"revision",-1);if(revision<0)throw error(400,"缺少通知配置版本，请刷新。");

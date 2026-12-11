@@ -6,9 +6,10 @@ import static com.yuwatang.reservation.Data.*;
 /** Permission dependencies and scope rules shared by role validation and the editor. */
 final class RbacPolicy {
     private RbacPolicy() {}
+    static final Set<String> SUPER_ADMIN_ONLY=Set.of(DesktopAlerts.PERMISSION);
     static final Set<String> HEADQUARTERS_ONLY=Set.of("content:write","content:publish","roles:write",
         "chat:route","customers:master","appointments:export","customers:export","imports:write","integrations:read","integrations:write",
-        "wechat-menu:read","wechat-menu:write","wechat-menu:publish","service-replies:read","service-replies:write","wallets:opening");
+        "wechat-menu:read","wechat-menu:write","wechat-menu:publish","service-replies:read","service-replies:write","wallets:opening",DesktopAlerts.PERMISSION);
     static final Map<String,List<String>> REQUIRES=Map.ofEntries(
         Map.entry("integrations:write",List.of("integrations:read")),
         Map.entry("wallets:read",List.of("customers:read")),
@@ -41,6 +42,7 @@ final class RbacPolicy {
 
     static Set<String> normalize(Data d,List<String> requested,String scope) {
         Set<String> result=new LinkedHashSet<>(requested);
+        if(result.stream().anyMatch(SUPER_ADMIN_ONLY::contains))throw error(400,"PC 消息提醒配置为系统超管保留权限，不能分配给其他角色。");
         for(String code:requested) {
             if(d.count("SELECT COUNT(*) FROM permission WHERE code=?",code)!=1)throw error(400,"权限标识不存在。");
         }
@@ -58,6 +60,7 @@ final class RbacPolicy {
         return d.rows("SELECT * FROM permission ORDER BY module,code").stream().peek(p->{
             String code=str(p,"code");
             p.put("headquartersOnly",HEADQUARTERS_ONLY.contains(code));
+            p.put("superAdminOnly",SUPER_ADMIN_ONLY.contains(code));
             p.put("requires",REQUIRES.getOrDefault(code,List.of()));
         }).toList();
     }

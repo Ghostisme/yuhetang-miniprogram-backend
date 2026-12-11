@@ -138,7 +138,7 @@ class NotificationIntegrationTest {
     }
     @Test void disabledChannelsDoNotEnqueueNewMessages()throws Exception{
         var config=settings("yuyao");for(String flag:NotificationChannels.FLAGS)config.put(flag,false);
-        request(put("/api/admin/notifications/config"),manager,config,200);confirm(create());
+        request(put("/api/admin/notifications/config"),hq,config,200);confirm(create());
         assertEquals(0,d.count("SELECT COUNT(*) FROM notification_outbox"));
     }
     @Test void missingSmsConfigurationIsRecordedWithoutCallingProvider()throws Exception{
