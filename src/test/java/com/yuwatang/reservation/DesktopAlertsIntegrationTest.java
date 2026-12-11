@@ -34,6 +34,7 @@ class DesktopAlertsIntegrationTest {
         for(String p:List.of("notifications:read","notifications:write","roles:write","roles:read"))d.update("INSERT INTO role_permission VALUES('desktop-operator',?)",p);
     }
     @BeforeEach void reset(){
+        d.update("DELETE FROM audit_log WHERE action='desktop-notifications.save'");
         var initial=new LinkedHashMap<>(defaults);initial.remove("revision");initial.remove("savedAt");
         d.update("UPDATE desktop_notification_config SET revision=0,config_json=?,saved_at=''",d.stringify(initial));
         d.update("DELETE FROM role_permission WHERE permission_code=?",DesktopAlerts.PERMISSION);
@@ -50,6 +51,7 @@ class DesktopAlertsIntegrationTest {
     @Test void defaultsAndPermissionAreExplicit()throws Exception{
         var state=json(get(BASE),hq,null,200);assertEquals(0,integer(state,"revision",-1));
         assertEquals("叮咚，您有一条新的顾客预约消息，请尽快查看！",state.get("speechText"));
+        assertEquals(DesktopAlerts.DEFAULT_SPEECH,d.object(state.get("speechTexts")));
         assertEquals(List.of("appointment.created"),state.get("events"));
         assertEquals(1,d.count("SELECT COUNT(*) FROM role_permission WHERE permission_code=?",DesktopAlerts.PERMISSION));
         var permission=RbacPolicy.catalog(d).stream().filter(p->DesktopAlerts.PERMISSION.equals(p.get("code"))).findFirst().orElseThrow();
@@ -75,7 +77,7 @@ class DesktopAlertsIntegrationTest {
     }
     @Test void configurationUsesRevisionAndAuditWithoutAffectingWalletsOrOtherChannels()throws Exception{
         int wallets=d.count("SELECT COUNT(*) FROM member_wallet"),outbox=d.count("SELECT COUNT(*) FROM notification_outbox");
-        var input=draft();input.put("enabled",false);input.put("sound","soft-alarm");input.put("volume",35);input.put("speechText","叮咚，新的{消息类型}，请查看。");
+        var input=draft();input.remove("speechTexts");input.put("enabled",false);input.put("sound","soft-alarm");input.put("volume",35);input.put("speechText","叮咚，新的{消息类型}，请查看。");
         var result=json(put(BASE),hq,input,200);assertEquals(1,integer(result,"revision",-1));assertFalse(bool(result,"enabled"));
         json(put(BASE),hq,input,409);
         assertEquals(wallets,d.count("SELECT COUNT(*) FROM member_wallet"));assertEquals(outbox,d.count("SELECT COUNT(*) FROM notification_outbox"));
@@ -93,6 +95,46 @@ class DesktopAlertsIntegrationTest {
     }
     @Test void emptyLongAndControlCharacterSpeechIsRejected()throws Exception{
         for(String bad:List.of(" ","长".repeat(181),"换\n行","隐\u0000藏")){var input=draft();input.put("speechText",bad);json(put(BASE),hq,input,400);}
+    }
+    @Test void legacyConfigurationExpandsWithoutChangingUserPolicyOrStoredRevision()throws Exception{
+        var legacy=draft();legacy.remove("speechTexts");legacy.remove("revision");legacy.remove("savedAt");
+        legacy.put("speechText","您有一条新的顾客预约消息，请尽快查看！");legacy.put("sound","soft-alarm");legacy.put("events",new ArrayList<>(DesktopAlerts.EVENTS));
+        String stored=d.stringify(legacy);
+        d.update("UPDATE desktop_notification_config SET revision=7,config_json=?,saved_at='original'",stored);
+        var state=json(get(BASE),hq,null,200);var texts=d.object(state.get("speechTexts"));
+        assertEquals(legacy.get("speechText"),texts.get("appointment.created"));
+        for(String event:DesktopAlerts.EVENTS)if(!event.equals("appointment.created"))assertEquals(DesktopAlerts.DEFAULT_SPEECH.get(event),texts.get(event));
+        assertEquals(legacy.get("events"),state.get("events"));assertEquals("soft-alarm",state.get("sound"));assertEquals(60,integer(state,"volume",-1));
+        assertEquals(7,integer(state,"revision",-1));assertEquals("original",state.get("savedAt"));
+        assertEquals(stored,d.one("SELECT config_json FROM desktop_notification_config WHERE id='default'").get("configJson"));
+        assertEquals(state,json(get(BASE+"/effective"),branch,null,200));
+        assertEquals(state,d.object(json(get("/api/admin/inbox/summary"),hq,null,200).get("desktopAlerts")));
+    }
+    @Test void fourEventTextsPersistAcrossConfigurationInboxAndRuntimeReads()throws Exception{
+        var input=draft();var texts=new LinkedHashMap<String,String>();
+        for(String event:DesktopAlerts.EVENTS)texts.put(event,"独立播报："+event);
+        input.put("speechTexts",texts);input.put("speechText",texts.get("appointment.created"));input.put("events",new ArrayList<>(DesktopAlerts.EVENTS));
+        var saved=json(put(BASE),hq,input,200);
+        assertEquals(texts,d.object(saved.get("speechTexts")));assertEquals(1,integer(saved,"revision",-1));
+        assertEquals(saved,json(get(BASE),hq,null,200));assertEquals(saved,json(get(BASE+"/effective"),branch,null,200));
+        assertEquals(saved,d.object(json(get("/api/admin/inbox/summary"),hq,null,200).get("desktopAlerts")));
+        var olderClient=new LinkedHashMap<>(saved);olderClient.remove("speechTexts");olderClient.put("speechText","旧页面修改的新预约文案");
+        var updated=json(put(BASE),hq,olderClient,200);texts.put("appointment.created","旧页面修改的新预约文案");
+        assertEquals(texts,d.object(updated.get("speechTexts")));assertEquals(2,integer(updated,"revision",-1));
+    }
+    @Test void invalidEventTextMapsAreRejectedWithoutPartialSaves()throws Exception{
+        for(Object bad:List.of("text",List.of(),Map.of(),Map.of("unknown","文案"))){var input=draft();input.put("speechTexts",bad);json(put(BASE),hq,input,400);}
+        for(String event:DesktopAlerts.EVENTS){
+            for(Object bad:List.of(" ","长".repeat(181),"换\r行","隐\u0085藏","换\u2028行",23)){
+                var input=draft();var texts=d.object(input.get("speechTexts"));texts.put(event,bad);input.put("speechTexts",texts);json(put(BASE),hq,input,400);
+            }
+            var input=draft();var texts=d.object(input.get("speechTexts"));texts.remove(event);input.put("speechTexts",texts);json(put(BASE),hq,input,400);
+        }
+        var input=draft();input.put("speechTexts",null);json(put(BASE),hq,input,400);
+        input=draft();input.put("speechText","不一致的旧文案");json(put(BASE),hq,input,400);
+        input=draft();var texts=d.object(input.get("speechTexts"));texts.put("unknown","未知事件");input.put("speechTexts",texts);json(put(BASE),hq,input,400);
+        assertEquals(0,integer(alerts.effective(),"revision",-1));
+        input=draft();texts=d.object(input.get("speechTexts"));texts.put("chat.new","长".repeat(180));input.put("speechTexts",texts);json(put(BASE),hq,input,200);
     }
     @Test void reservedPermissionCannotBeAssignedToCustomOrBranchRoles(){
         for(String scope:List.of("GLOBAL","STORE"))assertThrows(org.springframework.web.server.ResponseStatusException.class,

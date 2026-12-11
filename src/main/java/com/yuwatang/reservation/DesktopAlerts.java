@@ -13,6 +13,11 @@ class DesktopAlerts {
     static final String PERMISSION="desktop-notifications:write";
     static final Set<String> EVENTS=Set.of("appointment.created","appointment.reschedule_requested","appointment.overdue","chat.new");
     static final Set<String> SOUNDS=Set.of("dingdong","soft-alarm");
+    static final Map<String,String> DEFAULT_SPEECH=Map.of(
+        "appointment.created","叮咚，您有一条新的顾客预约消息，请尽快查看！",
+        "appointment.reschedule_requested","叮咚，您有一条顾客改约申请，请尽快处理！",
+        "appointment.overdue","叮咚，您有一条预约待确认超时提醒，请尽快处理！",
+        "chat.new","叮咚，您有一条新的顾客咨询消息，请尽快回复！");
     final Data d;
     DesktopAlerts(Data d){this.d=d;}
     static void requireAdmin(Admin a){
@@ -22,8 +27,24 @@ class DesktopAlerts {
     Map<String,Object> effective(){
         var row=d.one("SELECT * FROM desktop_notification_config WHERE id='default'");
         var result=new LinkedHashMap<>(d.object(row.get("configJson")));
+        // Expand legacy JSON on read without changing the operator's saved policy or revision.
+        var texts=speechTexts(result);
+        result.put("speechTexts",texts);result.put("speechText",texts.get("appointment.created"));
         result.put("revision",row.get("revision"));result.put("savedAt",row.get("savedAt"));
         return result;
+    }
+    static String speech(Object value){
+        if(!(value instanceof String s)||s.trim().isEmpty()||s.length()>180)throw error(400,"每类事件的播报内容应为 1 至 180 字。");
+        if(s.codePoints().anyMatch(c->Character.isISOControl(c)||c==0x2028||c==0x2029))throw error(400,"播报内容不能包含控制字符或换行。");
+        return s.trim();
+    }
+    static Map<String,String> speechTexts(Map<String,Object> config){
+        var texts=new LinkedHashMap<>(DEFAULT_SPEECH);
+        if(config.containsKey("speechTexts")){
+            if(!(config.get("speechTexts") instanceof Map<?,?> supplied)||!supplied.keySet().equals(EVENTS))throw error(400,"请为四类提醒事件分别填写播报内容。");
+            for(String event:EVENTS)texts.put(event,speech(supplied.get(event)));
+        }else texts.put("appointment.created",speech(config.get("speechText")));
+        return texts;
     }
     @Transactional public Map<String,Object> save(Admin a,Map<String,Object> input){
         requireAdmin(a);
@@ -37,12 +58,18 @@ class DesktopAlerts {
         String sound=text(input,"sound",1,30);if(!SOUNDS.contains(sound))throw error(400,"请选择支持的提示音。");
         Object rawVolume=input.get("volume");
         if(!(rawVolume instanceof Number n)||n.doubleValue()!=n.intValue()||n.intValue()<0||n.intValue()>100)throw error(400,"音量应为 0 至 100 的整数。");
-        String speech=text(input,"speechText",1,180);
-        if(speech.codePoints().anyMatch(c->Character.isISOControl(c)||c==0x2028||c==0x2029))throw error(400,"播报内容不能包含控制字符或换行。");
+        Map<String,String> texts;
+        if(input.containsKey("speechTexts")){
+            texts=speechTexts(input);
+            if(input.containsKey("speechText")&&!speech(input.get("speechText")).equals(texts.get("appointment.created")))throw error(400,"新预约播报内容不一致，请重新加载配置。");
+        }else{
+            // An already-open older admin can update the appointment text without erasing the other three.
+            texts=speechTexts(d.object(row.get("configJson")));texts.put("appointment.created",speech(input.get("speechText")));
+        }
         if(!(input.get("events") instanceof List<?> requested)||requested.isEmpty()||requested.size()>EVENTS.size()
                 ||requested.stream().anyMatch(e->!(e instanceof String)||!EVENTS.contains(e))
                 ||new HashSet<>(requested).size()!=requested.size())throw error(400,"请至少选择一种有效提醒事件，且不能重复。");
-        config.put("sound",sound);config.put("volume",((Number)rawVolume).intValue());config.put("speechText",speech);config.put("events",requested);
+        config.put("sound",sound);config.put("volume",((Number)rawVolume).intValue());config.put("speechText",texts.get("appointment.created"));config.put("speechTexts",texts);config.put("events",requested);
         d.update("UPDATE desktop_notification_config SET revision=revision+1,config_json=?,saved_at=? WHERE id='default'",d.stringify(config),now());
         d.audit(a,null,"desktop-notifications.save","default","更新 PC 提醒配置；版本="+(integer(row,"revision",0)+1));
         return effective();
