@@ -12,7 +12,8 @@ class MemberBookings {
 
     Map<String,Object> profile(String identity,Admin actor,String phone){
         if(actor==null){
-            var profiles=d.rows("SELECT cp.*,ca.phone_verified_at,ca.authorized_phone FROM customer_profile cp JOIN customer_account ca ON ca.customer_profile_id=cp.id WHERE ca.identity_id=?",identity);
+            MemberMatching.refreshLocked(d,identity);
+            var profiles=d.rows("SELECT cp.*,ca.phone_verified_at,ca.authorized_phone FROM customer_profile cp JOIN customer_account ca ON ca.customer_profile_id=cp.id WHERE ca.identity_id=? AND ca.membership_link_rule<>'REVIEW_REQUIRED'",identity);
             if(profiles.isEmpty()||!phone.equals(MemberPhone.authorized(profiles.get(0))))return Map.of();
             return profiles.get(0);
         }

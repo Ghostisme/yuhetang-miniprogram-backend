@@ -6,6 +6,7 @@ import org.springframework.web.multipart.MultipartFile;
 import org.springframework.http.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.annotation.Isolation;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import javax.imageio.ImageIO;
@@ -73,7 +74,7 @@ class FilesApi {
         return rows;
     }
     static boolean flag(Map<String,Object> row,String key,boolean fallback){String s=str(row,key);if(s.isBlank())return fallback;if(!Set.of("true","false","1","0","是","否").contains(s))throw error(400,key+"须填写true/false或是/否");return Set.of("true","1","是").contains(s);}
-    @PostMapping("/imports/{kind}") @Permit("imports:write") @Transactional public Map<String,Object> importData(HttpServletRequest r,@PathVariable String kind,@RequestParam(defaultValue="false")boolean commit,@RequestPart MultipartFile file)throws IOException{var a=auth.admin(r);AdminService.hq(a);var rows=parse(file,headers(kind));List<String> errors=new ArrayList<>();Set<String> unique=new HashSet<>();if(rows.isEmpty())errors.add("请至少填写一行资料。");for(var row:rows)try{String name=text(row,"name",1,60);if(kind.equals("members")){catalog.store(text(row,"storeId",1,64));flag(row,"memberVerified",false);text(row,"memberGrade",0,60);new CustomerRecords(d).validateImport(row,unique);}
+    @PostMapping("/imports/{kind}") @Permit("imports:write") @Transactional(isolation=Isolation.READ_COMMITTED) public Map<String,Object> importData(HttpServletRequest r,@PathVariable String kind,@RequestParam(defaultValue="false")boolean commit,@RequestPart MultipartFile file)throws IOException{var a=auth.admin(r);AdminService.hq(a);var rows=parse(file,headers(kind));List<String> errors=new ArrayList<>();Set<String> unique=new HashSet<>();if(rows.isEmpty())errors.add("请至少填写一行资料。");for(var row:rows)try{String name=text(row,"name",1,60);if(kind.equals("members")){catalog.store(text(row,"storeId",1,64));flag(row,"memberVerified",false);text(row,"memberGrade",0,60);new CustomerRecords(d).validateImport(row,unique);}
             else if(kind.equals("therapists")){
                 String id=text(row,"id",1,64),sid=text(row,"storeId",1,64);
                 if(!id.matches("[A-Za-z0-9_-]+"))throw error(400,"调理师资料编号仅支持字母数字横线下划线");
@@ -106,7 +107,7 @@ class FilesApi {
                 else d.update("UPDATE therapist SET name=?,profile_json=?,enabled=? WHERE id=?",row.get("name"),d.stringify(profile),enabled,id);
             }
             else if(kind.equals("stores")){admin.importStore(a,row);}
-        }if(kind.equals("services")){var content=admin.content(a);var items=new ArrayList<>(catalog.collection(content,"services"));for(var row:rows){String id=str(row,"id");Map<String,Object> item=new LinkedHashMap<>(items.stream().filter(s->id.equals(str(s,"id"))).findFirst().orElse(Map.of("id",id,"english","WELLNESS RITUAL","tag","门店养护","steps",List.of("到店沟通","细致养护"))));for(String key:headers(kind))if(!key.equals("enabled"))item.put(key,row.get(key));item.put("enabled",flag(row,"enabled",true));items.removeIf(s->id.equals(str(s,"id")));items.add(item);}content.put("services",items);admin.saveContent(a,content,false);}d.audit(a,null,"import."+kind,kind,"成功处理="+rows.size()+"；品项保存为草稿待发布");}
+        }if(kind.equals("members")){var phones=new LinkedHashSet<String>();for(var row:rows)phones.add(str(row,"_normalizedPhone"));MemberMatching.refreshAfterImport(d,phones);}if(kind.equals("services")){var content=admin.content(a);var items=new ArrayList<>(catalog.collection(content,"services"));for(var row:rows){String id=str(row,"id");Map<String,Object> item=new LinkedHashMap<>(items.stream().filter(s->id.equals(str(s,"id"))).findFirst().orElse(Map.of("id",id,"english","WELLNESS RITUAL","tag","门店养护","steps",List.of("到店沟通","细致养护"))));for(String key:headers(kind))if(!key.equals("enabled"))item.put(key,row.get(key));item.put("enabled",flag(row,"enabled",true));items.removeIf(s->id.equals(str(s,"id")));items.add(item);}content.put("services",items);admin.saveContent(a,content,false);}d.audit(a,null,"import."+kind,kind,"成功处理="+rows.size()+"；品项保存为草稿待发布");}
         var warnings=rows.stream().filter(row->bool(row,"_phoneNeedsReview")).limit(100).map(row->"第"+row.get("_row")+"行：历史号码含感叹号，将保留原始号码并作为待核实档案导入，不自动关联微信或合并余额。").toList();
         var preview=rows.stream().limit(8).map(row->{var view=new LinkedHashMap<>(row);view.keySet().removeIf(key->key.startsWith("_")&&!key.equals("_row"));if(row.containsKey("_originalPhone")){view.put("originalPhone",row.get("_originalPhone"));view.put("matchStatus",bool(row,"_phoneNeedsReview")?"待人工核实":"正常号码（关联时核对唯一性）");}return view;}).toList();
         return Map.of("valid",errors.isEmpty(),"total",rows.size(),"errors",errors,"warnings",warnings,"reviewCount",rows.stream().filter(row->bool(row,"_phoneNeedsReview")).count(),"rows",preview,"imported",commit?rows.size():0,"servicesSavedAsDraft",kind.equals("services"));}

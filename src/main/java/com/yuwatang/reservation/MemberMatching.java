@@ -5,6 +5,7 @@ import java.text.Normalizer;
 import java.util.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.bind.annotation.*;
 import static com.yuwatang.reservation.Data.*;
@@ -18,7 +19,7 @@ class MemberMatching {
         d.one("SELECT id FROM customer_matching_guard WHERE id=1 FOR UPDATE");
     }
     final Data d;final TransactionTemplate tx;
-    MemberMatching(Data d,PlatformTransactionManager tm){this.d=d;tx=new TransactionTemplate(tm);}
+    MemberMatching(Data d,PlatformTransactionManager tm){this.d=d;tx=new TransactionTemplate(tm);tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);}
     record Hit(String id,Set<String> rules){boolean trusted(){return rules.stream().anyMatch(Set.of("EXACT_PHONE","NORMALIZED_PHONE","VERIFIED_PHONE")::contains);}}
     List<Hit> phoneHits(String phone){return phoneHits(d,phone);}
     static List<Hit> phoneHits(Data d,String phone){
@@ -43,6 +44,97 @@ class MemberMatching {
             hits.computeIfAbsent(str(row,"customerProfileId"),key->new LinkedHashSet<>()).add("VERIFIED_PHONE");
         return hits.entrySet().stream().map(entry->new Hit(entry.getKey(),entry.getValue())).toList();
     }
+    record Relink(String previous,String target,String phone,String rule) {}
+
+    /** Refresh old sessions too: authorization can predate the import by months. */
+    boolean refresh(String identity){
+        // The common, already-verified member path does not take the global write guard.
+        if(relink(d,identity)==null)return false;
+        return Boolean.TRUE.equals(tx.execute(status->{lock(d);return refreshLocked(d,identity);}));
+    }
+
+    /** Called only while the matching guard is held (booking/import/authorization). */
+    static boolean refreshLocked(Data d,String identity){
+        Relink change=relink(d,identity);if(change==null)return false;
+        d.update("UPDATE customer_account SET customer_profile_id=?,authorized_phone=?,membership_link_rule=? WHERE identity_id=?",
+            change.target().isBlank()?null:change.target(),change.phone(),change.rule(),identity);
+        if(!change.previous().equals(change.target())||change.rule().equals("REVIEW_REQUIRED")){
+            d.update("DELETE FROM member_service_code WHERE identity_id=?",identity);
+            d.update("DELETE FROM member_service_binding WHERE identity_id=?",identity);
+        }
+        boolean linked=!change.rule().equals("REVIEW_REQUIRED");
+        if(linked)CustomerProfiles.source(d,change.target(),"MINIPROGRAM");
+        d.update("INSERT INTO audit_log VALUES(?,?,?,?,?,?,?,?)",id(),"system","会员关联校验",null,
+            linked?"customer.member-auto-link":"customer.member-auto-review",change.target(),
+            "核对既有手机号授权；identity="+identity+"；原档案="+change.previous()+"；规则="+change.rule()+"；不合并或修改会员资金与历史",now());
+        return true;
+    }
+
+    /** Reconcile once after the WHOLE import succeeds, never from its preview or per row. */
+    static void refreshAfterImport(Data d,Set<String> phones){
+        if(phones.isEmpty())return;
+        var canonical=new LinkedHashSet<String>();
+        for(String phone:phones){var p=MemberPhone.parse(phone);if(p.valid())canonical.add(p.normalized());}
+        if(canonical.isEmpty())return;
+        var identities=new LinkedHashSet<String>();var values=new ArrayList<>(canonical);
+        for(int start=0;start<values.size();start+=200){
+            var batch=values.subList(start,Math.min(start+200,values.size()));
+            for(var row:d.rows("SELECT identity_id FROM customer_account WHERE phone_verified_at IS NOT NULL AND phone_verified_at<>'' AND authorized_phone IN ("+String.join(",",Collections.nCopies(batch.size(),"?"))+")",batch.toArray()))identities.add(str(row,"identityId"));
+        }
+        // Before V21 the authorized number was implicit in the linked profile.
+        for(var row:d.rows("SELECT a.identity_id,p.phone FROM customer_account a JOIN customer_profile p ON p.id=a.customer_profile_id WHERE a.authorized_phone='' AND a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>''"))
+            if(canonical.contains(MemberPhone.parse(str(row,"phone")).normalized()))identities.add(str(row,"identityId"));
+        for(String identity:identities)refreshLocked(d,identity);
+    }
+
+    private static Relink relink(Data d,String identity){
+        var rows=d.rows("SELECT a.*,p.phone FROM customer_account a LEFT JOIN customer_profile p ON p.id=a.customer_profile_id WHERE a.identity_id=?",identity);
+        if(rows.isEmpty())return null;var account=rows.get(0);String phone=MemberPhone.authorized(account);
+        if(phone.isBlank()||str(account,"profileConsentAt").isBlank()||str(account,"displayName").isBlank())return null;
+        String previous=str(account,"customerProfileId");
+        if(!previous.isBlank()&&Set.of("NEW_PROFILE","REVIEW_REQUIRED").contains(str(account,"membershipLinkRule"))
+            &&bool(d.one("SELECT member_verified FROM customer_profile WHERE id=?",previous),"memberVerified")){
+            // The import may have upgraded the original placeholder in-place. Validate
+            // against the final batch, without ever moving an existing financial owner.
+            var hits=phoneHits(d,phone);
+            if(hits.size()==1&&hits.get(0).trusted()&&hits.get(0).id().equals(previous))
+                return new Relink(previous,previous,phone,"PHONE_MATCH");
+            return str(account,"membershipLinkRule").equals("REVIEW_REQUIRED")?null:new Relink(previous,previous,phone,"REVIEW_REQUIRED");
+        }
+        // A manual association, imported record or financial owner is never silently reassigned.
+        if(!previous.isBlank()&&!placeholder(d,account))return null;
+        var hits=phoneHits(d,phone);
+        var candidates=hits.stream().filter(hit->!hit.id().equals(previous)).toList();
+        if(candidates.size()==1&&candidates.get(0).trusted()){
+            var hit=candidates.get(0);return new Relink(previous,hit.id(),phone,hit.rules().contains("VERIFIED_PHONE")?"VERIFIED_PHONE":"PHONE_MATCH");
+        }
+        if(!previous.isBlank()&&!candidates.isEmpty()&&!str(account,"membershipLinkRule").equals("REVIEW_REQUIRED"))
+            return new Relink(previous,previous,phone,"REVIEW_REQUIRED");
+        return null;
+    }
+
+    private static boolean placeholder(Data d,Map<String,Object> account){
+        if(!Set.of("","NEW_PROFILE","REVIEW_REQUIRED").contains(str(account,"membershipLinkRule")))return false;
+        String pid=str(account,"customerProfileId");var profile=d.one("SELECT * FROM customer_profile WHERE id=?",pid);
+        if(bool(profile,"memberVerified")||!str(profile,"externalId").isBlank()||!str(profile,"originalStoreId").isBlank()
+            ||!str(profile,"memberGrade").isBlank()||!str(profile,"sharedNote").isBlank())return false;
+        if(d.count("SELECT COUNT(*) FROM customer_source WHERE customer_profile_id=? AND source='MINIPROGRAM'",pid)==0
+            ||d.count("SELECT COUNT(*) FROM customer_source WHERE customer_profile_id=? AND source<>'MINIPROGRAM'",pid)>0
+            ||d.count("SELECT COUNT(*) FROM store_customer WHERE customer_profile_id=? AND (private_note<>'' OR source<>'MINIPROGRAM' OR preferred_therapist_id IS NOT NULL)",pid)>0
+            ||d.count("SELECT COUNT(*) FROM customer_contact WHERE customer_profile_id=? AND contact_note<>''",pid)>0
+            ||d.count("SELECT COUNT(*) FROM customer_import_key WHERE customer_profile_id=?",pid)>0
+            ||d.count("SELECT COUNT(*) FROM customer_verified_phone WHERE customer_profile_id=?",pid)>0
+            ||d.count("SELECT COUNT(*) FROM dianping_customer_link WHERE customer_profile_id=?",pid)>0)return false;
+        return !financialOwner(d,pid);
+    }
+
+    private static boolean financialOwner(Data d,String pid){
+        return d.count("SELECT COUNT(*) FROM customer_profile WHERE id=? AND member_verified=TRUE",pid)>0
+            ||d.count("SELECT COUNT(*) FROM member_wallet WHERE customer_profile_id=?",pid)>0
+            ||d.count("SELECT COUNT(*) FROM customer_consumption_history WHERE customer_profile_id=?",pid)>0
+            ||d.count("SELECT COUNT(*) FROM ku52_member_card WHERE customer_profile_id=?",pid)>0
+            ||d.count("SELECT COUNT(*) FROM ku52_consumption_record WHERE customer_profile_id=?",pid)>0;
+    }
     static void permit(Admin a){AdminService.hq(a);a.require("customers:read");a.require("customers:master");a.require("customers:write");a.require("appointments:phone");}
     Map<String,Object> evidence(String customer){
         var profile=d.one("SELECT * FROM customer_profile WHERE id=?",customer);
@@ -62,11 +154,7 @@ class MemberMatching {
     static String name(String input){return Normalizer.normalize(input,Normalizer.Form.NFKC).trim().replaceAll("[\\s\\p{Z}]+"," ").toLowerCase(Locale.ROOT);}
     String switchBlock(String from,String to){
         if(from.isBlank()||from.equals(to))return "";
-        if(d.count("SELECT COUNT(*) FROM customer_profile WHERE id=? AND member_verified=TRUE",from)>0
-            ||d.count("SELECT COUNT(*) FROM member_wallet WHERE customer_profile_id=?",from)>0
-            ||d.count("SELECT COUNT(*) FROM customer_consumption_history WHERE customer_profile_id=?",from)>0
-            ||d.count("SELECT COUNT(*) FROM ku52_member_card WHERE customer_profile_id=?",from)>0
-            ||d.count("SELECT COUNT(*) FROM ku52_consumption_record WHERE customer_profile_id=?",from)>0)
+        if(financialOwner(d,from))
             return "该微信已关联另一份会员或资金档案，不能直接切换或合并，请先核实原关联。";
         return "";
     }

@@ -117,6 +117,16 @@ class MemberMatchingIntegrationTest {
         assertTrue(bool(candidate,"canLink"));assertFalse(bool(candidate,"canRememberPhone"));confirm(pid,confirmBody(input,candidate,false),200);
         assertEquals(pid,linked());assertEquals(master,d.rows("SELECT * FROM customer_profile ORDER BY id"));assertEquals(cards,d.rows("SELECT * FROM ku52_member_card ORDER BY id"));assertEquals(history,d.rows("SELECT * FROM ku52_consumption_record ORDER BY id"));
         assertNotEquals(previous,pid);assertEquals("13900005005",wallets.verified(identity).get("phone"));assertTrue(bool(request(get("/api/me/profile"),token,null,200),"memberVerified"));
+        // The published mini-program sends no member-link fields. Its existing token
+        // and original GET routes must immediately see the manually verified profile.
+        var legacyProfile=request(get("/api/me/profile"),token,null,200);
+        assertTrue(bool(legacyProfile,"phoneVerified"));assertTrue(bool(legacyProfile,"complete"));assertTrue(bool(legacyProfile,"memberVerified"));
+        var legacyWallet=request(get("/api/me/wallets"),token,null,200);
+        assertTrue(bool(legacyWallet,"balanceKnown"));assertEquals(123400,integer(legacyWallet,"totalFen",0));assertEquals(1,rows(legacyWallet,"accounts").size());
+        var legacyHistory=request(get("/api/me/consumption-records").param("page","1"),token,null,200);
+        assertEquals(1,integer(legacyHistory,"total",0));assertEquals("测试消费",rows(legacyHistory,"items").get(0).get("projectName"));
+        assertEquals(35000,integer(rows(legacyHistory,"items").get(0),"paidFen",0));
+        assertEquals(master,d.rows("SELECT * FROM customer_profile ORDER BY id"));assertEquals(cards,d.rows("SELECT * FROM ku52_member_card ORDER BY id"));assertEquals(history,d.rows("SELECT * FROM ku52_consumption_record ORDER BY id"));
         assertEquals(1,d.count("SELECT COUNT(*) FROM audit_log WHERE action='customer.member-link' AND target_id=?",pid));
     }
     @Test void manuallyLinkedMemberBooksAgainstTheSameProfileInsteadOfTheOldPhoneMatch()throws Exception{
@@ -224,5 +234,129 @@ class MemberMatchingIntegrationTest {
             try{request(post("/api/admin/customers/"+pid+"/member-matching/preview"),hq,input,403);}
             finally{d.update("INSERT INTO role_permission VALUES('hq',?)",permission);}
         }
+    }
+
+    @Test void authorizingBeforeImportUpgradesTheSameProfileWithoutAnotherLogin()throws Exception{
+        bind("before-import-code","13900005201","微信称呼");String original=linked();String originalToken=token;
+        var before=d.one("SELECT * FROM customer_account WHERE identity_id=?",identity);
+        var result=importFile(List.of(List.of("导入会员姓名","+86 139-0000-5201","yuyao","true","金卡","later-member-201")),true,200);
+        assertEquals(1,integer(result,"imported",0));assertEquals(original,linked());assertEquals(1,d.count("SELECT COUNT(*) FROM customer_profile"));
+        card(original,"CARD-LATER-201","MEMBER-LATER-201");
+        var current=request(get("/api/me/profile"),originalToken,null,200);
+        assertTrue(bool(current,"memberVerified"));assertTrue(bool(current,"complete"));assertEquals("微信称呼",current.get("name"));
+        assertEquals(before.get("phoneVerifiedAt"),d.one("SELECT * FROM customer_account WHERE identity_id=?",identity).get("phoneVerifiedAt"));
+        assertEquals(123400,integer(request(get("/api/me/wallets"),originalToken,null,200),"totalFen",0));
+        assertEquals("导入会员姓名",d.one("SELECT name FROM customer_profile WHERE id=?",original).get("name"));
+    }
+
+    @Test void importingCorrectedMemberResolvesAnAlreadyAuthorizedPendingAccount()throws Exception{
+        String target=profile("13900005202!","待核实会员",true,"later-member-202");
+        bind("pending-before-import","13900005202","本人称呼");assertEquals("",linked());
+        // The legacy contact has now been checked by staff, before a later normal import.
+        d.update("UPDATE customer_profile SET phone='13900005202' WHERE id=?",target);
+        importFile(List.of(List.of("待核实会员","13900005202","yuyao","true","金卡","later-member-202")),true,200);
+        assertEquals(target,linked(),"A successful import must also reconcile existing authorized accounts");
+        assertTrue(bool(request(get("/api/me/profile"),token,null,200),"memberVerified"));
+    }
+
+    @Test void existingTokenCanFindALaterLegacyMemberDirectlyFromWalletAndHistory()throws Exception{
+        bind("legacy-later-code","13900005203","微信称呼");String placeholder=linked();
+        var preserved=d.one("SELECT * FROM customer_profile WHERE id=?",placeholder);
+        String target=profile("+86 139-0000-5203","后导入会员",true,"later-member-203");card(target,"CARD-LATER-203","MEMBER-LATER-203");
+        d.update("INSERT INTO ku52_consumption_record VALUES(?,?,?,?,?,?,?,?,?,?)","later-history",target,"source-later-history","yuyao","ORDER-LATER","后导入消费",45000,"2026-11-20T10:00:00+08:00","RECORDED",now());
+        var cards=d.rows("SELECT * FROM ku52_member_card");var history=d.rows("SELECT * FROM ku52_consumption_record");
+        assertEquals(123400,integer(request(get("/api/me/wallets"),token,null,200),"totalFen",0));
+        assertEquals(target,linked());assertEquals(1,integer(request(get("/api/me/consumption-records"),token,null,200),"total",0));
+        assertEquals(preserved,d.one("SELECT * FROM customer_profile WHERE id=?",placeholder));
+        assertEquals(cards,d.rows("SELECT * FROM ku52_member_card"));assertEquals(history,d.rows("SELECT * FROM ku52_consumption_record"));
+        assertEquals(1,d.count("SELECT COUNT(*) FROM audit_log WHERE action='customer.member-auto-link' AND target_id=?",target));
+        request(get("/api/me/profile"),token,null,200);request(get("/api/me/wallets"),token,null,200);
+        assertEquals(1,d.count("SELECT COUNT(*) FROM audit_log WHERE action='customer.member-auto-link' AND target_id=?",target));
+    }
+
+    @Test void markedLaterImportNeedsReviewInsteadOfReturningThePlaceholderBalance()throws Exception{
+        bind("marked-later-code","13900005204","微信称呼");String placeholder=linked();
+        importFile(List.of(List.of("异常号会员","13900005204!","yuyao","true","金卡","later-member-204")),true,200);
+        String target=str(d.one("SELECT id FROM customer_profile WHERE external_id='later-member-204'"),"id");card(target,"CARD-LATER-204","MEMBER-LATER-204");
+        var current=request(get("/api/me/profile"),token,null,200);
+        assertEquals("REVIEW_REQUIRED",current.get("memberLinkStatus"));assertFalse(bool(current,"memberVerified"));
+        assertEquals(placeholder,linked());assertNotEquals(target,linked());
+        request(get("/api/me/wallets"),token,null,409);request(get("/api/me/consumption-records"),token,null,409);
+        assertEquals(123400,integer(d.one("SELECT balance_fen FROM ku52_member_card WHERE customer_profile_id=?",target),"balanceFen",0));
+    }
+
+    @Test void laterConflictingMembersNeverChooseTheFirstMatch()throws Exception{
+        bind("many-later-code","13900005205","微信称呼");String placeholder=linked();
+        profile("+86 139-0000-5205","甲会员",true,"later-member-205a");profile("１３９００００５２０５","乙会员",true,"later-member-205b");
+        assertEquals("REVIEW_REQUIRED",request(get("/api/me/profile"),token,null,200).get("memberLinkStatus"));
+        assertEquals(placeholder,linked());request(get("/api/me/wallets"),token,null,409);
+    }
+
+    @Test void bookingAlsoReconcilesALaterMemberWithoutRequiringTheProfilePage()throws Exception{
+        bind("booking-later-code","13900005206","微信称呼");String placeholder=linked();
+        String target=profile("+86 139-0000-5206","后导入会员",true,"later-member-206");
+        var appointment=book("13900005206",false);
+        assertEquals(target,linked());assertTrue(bool(d.object(appointment.get("membership")),"memberVerified"));
+        assertEquals(target,d.one("SELECT customer_profile_id FROM appointment_membership WHERE appointment_id=?",appointment.get("id")).get("customerProfileId"));
+        assertEquals(1,d.count("SELECT COUNT(*) FROM customer_profile WHERE id=?",placeholder));
+    }
+
+    @Test void legacyImplicitAuthorizationCanReconcileWithoutModifyingTheAuthorizedTime()throws Exception{
+        bind("implicit-later-code","13900005207","微信称呼");String old=linked();
+        String target=profile("１３９００００５２０７","后导入会员",true,"later-member-207");
+        d.update("UPDATE customer_account SET authorized_phone='',membership_link_rule='' WHERE identity_id=?",identity);
+        Object verifiedAt=d.one("SELECT phone_verified_at FROM customer_account WHERE identity_id=?",identity).get("phoneVerifiedAt");
+        assertTrue(bool(request(get("/api/me/profile"),token,null,200),"memberVerified"));assertEquals(target,linked());assertNotEquals(old,target);
+        assertEquals(verifiedAt,d.one("SELECT phone_verified_at FROM customer_account WHERE identity_id=?",identity).get("phoneVerifiedAt"));
+    }
+
+    @Test void aFundedPlaceholderIsNotReassignedAndManualAssociationsStayAuthoritative()throws Exception{
+        bind("funded-later-code","13900005208","微信称呼");String old=linked();
+        card(old,"CARD-OLD-208","MEMBER-OLD-208");String target=profile("+86 139-0000-5208","后导入会员",true,"later-member-208");
+        var cards=d.rows("SELECT * FROM ku52_member_card");
+        request(get("/api/me/wallets"),token,null,200);assertEquals(old,linked());assertEquals(cards,d.rows("SELECT * FROM ku52_member_card"));
+        d.update("DELETE FROM ku52_member_card WHERE customer_profile_id=?",old);
+        d.update("UPDATE customer_account SET membership_link_rule='ADMIN_VERIFIED' WHERE identity_id=?",identity);
+        request(get("/api/me/profile"),token,null,200);assertEquals(old,linked());assertNotEquals(target,linked());
+    }
+
+    @Test void revokedPhoneAuthorizationIsNeverRecreatedByAnImport()throws Exception{
+        bind("revoked-later-code","13900005209","微信称呼");String old=linked();
+        d.update("UPDATE customer_account SET phone_verified_at=NULL WHERE identity_id=?",identity);
+        importFile(List.of(List.of("导入会员","13900005209","yuyao","true","金卡","later-member-209")),true,200);
+        var current=request(get("/api/me/profile"),token,null,200);
+        assertFalse(bool(current,"phoneVerified"));assertFalse(bool(current,"memberVerified"));assertEquals("PHONE_REQUIRED",current.get("memberLinkStatus"));assertEquals(old,linked());
+        request(get("/api/me/wallets"),token,null,409);
+    }
+
+    @Test void previewsAndRejectedBatchesDoNotReassociateAccounts()throws Exception{
+        String target=profile("13900005210!","原会员",true,"later-member-210");
+        bind("preview-later-code","13900005210","微信称呼");assertEquals("",linked());
+        d.update("UPDATE customer_profile SET phone='13900005210' WHERE id=?",target);
+        var row=List.of("原会员","13900005210","yuyao","true","金卡","later-member-210");
+        importFile(List.of(row),false,200);assertEquals("",linked());
+        importFile(List.of(row,List.of("重复号码","+8613900005210","yuyao","true","金卡","other-210")),true,400);assertEquals("",linked());
+        assertEquals(0,d.count("SELECT COUNT(*) FROM audit_log WHERE action='customer.member-auto-link' AND target_id=?",target));
+        importFile(List.of(row),true,200);assertEquals(target,linked());
+    }
+
+    @Test void wholeBatchConflictsAreReviewedBeforeAnInPlaceMembershipUpgradeIsExposed()throws Exception{
+        bind("batch-later-code","13900005211","微信称呼");String old=linked();
+        importFile(List.of(List.of("正常号会员","13900005211","yuyao","true","金卡","later-member-211a"),
+            List.of("异常号会员","13900005211!","yuyao","true","金卡","later-member-211b")),true,200);
+        var current=request(get("/api/me/profile"),token,null,200);
+        assertEquals(old,linked());assertEquals("REVIEW_REQUIRED",current.get("memberLinkStatus"));assertFalse(bool(current,"memberVerified"));
+        request(get("/api/me/wallets"),token,null,409);
+    }
+
+    @Test void automaticReassociationRevokesOldServiceCodesButPreservesBothMasters()throws Exception{
+        bind("service-later-code","13900005212","微信称呼");String old=linked();
+        messages.code(identity);d.update("INSERT INTO member_service_binding VALUES(?,?,?,?,?,?)","member-match-test","later-service-openid",old,identity,"13900005212",now());
+        String target=profile("+86 139-0000-5212","后导入会员",true,"later-member-212");
+        var masters=d.rows("SELECT * FROM customer_profile ORDER BY id");
+        request(get("/api/me/profile"),token,null,200);assertEquals(target,linked());
+        assertEquals(0,d.count("SELECT COUNT(*) FROM member_service_code WHERE identity_id=?",identity));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM member_service_binding WHERE identity_id=?",identity));
+        assertEquals(masters,d.rows("SELECT * FROM customer_profile ORDER BY id"));
     }
 }

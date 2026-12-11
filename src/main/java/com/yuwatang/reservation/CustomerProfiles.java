@@ -12,10 +12,10 @@ import static com.yuwatang.reservation.Data.*;
 /** Link WeChat identities to shared customer records only after phone authorization. */
 @Service
 class CustomerProfiles {
-    final Data d;final WechatGateway wx;final TransactionTemplate tx;final MemberMatching matching;
+    final Data d;final WechatGateway wx;final TransactionTemplate tx;final MemberMatching matching;final Ku52MemberSync sync;
     static final Set<String> SOURCES=Set.of("MINIPROGRAM","DIANPING","WECHAT","PHONE","WALKIN","IMPORT");
-    CustomerProfiles(Data d,WechatGateway wx,PlatformTransactionManager tm,MemberMatching matching){
-        this.d=d;this.wx=wx;this.matching=matching;tx=new TransactionTemplate(tm);
+    CustomerProfiles(Data d,WechatGateway wx,PlatformTransactionManager tm,MemberMatching matching,Ku52MemberSync sync){
+        this.d=d;this.wx=wx;this.matching=matching;this.sync=sync;tx=new TransactionTemplate(tm);
         tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
     static void recordLogin(Data d,String identity){
@@ -31,20 +31,23 @@ class CustomerProfiles {
     }
     static List<String> sources(Data d,String pid){return d.rows("SELECT source FROM customer_source WHERE customer_profile_id=? ORDER BY first_seen_at,source",pid).stream().map(r->str(r,"source")).toList();}
     Map<String,Object> get(String identity){
+        matching.refresh(identity);
+        sync.reconcileIdentityMembership(identity);
         var account=d.one("SELECT a.*,i.is_development FROM customer_account a JOIN customer_identity i ON i.id=a.identity_id WHERE a.identity_id=?",identity);
         String pid=str(account,"customerProfileId");
         var profile=pid.isBlank()?Map.<String,Object>of():d.one("SELECT * FROM customer_profile WHERE id=?",pid);
         var authorization=new LinkedHashMap<>(account);authorization.put("phone",str(profile,"phone"));
         String authorizedPhone=MemberPhone.authorized(authorization);boolean verified=!authorizedPhone.isBlank();
+        boolean member=verified&&bool(profile,"memberVerified")&&!str(account,"membershipLinkRule").equals("REVIEW_REQUIRED");
         String name=str(account,"displayName");if(name.isBlank())name=str(profile,"name");
         Map<String,Object> result=new LinkedHashMap<>();
         result.put("name",name);result.put("phone",authorizedPhone);
-        result.put("phoneVerified",verified);result.put("memberVerified",verified&&bool(profile,"memberVerified"));
-        result.put("memberStatus",verified&&bool(profile,"memberVerified")?"MEMBER":"NON_MEMBER");
-        result.put("memberGrade",verified?str(profile,"memberGrade"):"");
-        result.put("memberLinkStatus",!verified?"PHONE_REQUIRED":pid.isBlank()?"REVIEW_REQUIRED":bool(profile,"memberVerified")?"LINKED":"NOT_FOUND");
+        result.put("phoneVerified",verified);result.put("memberVerified",member);
+        result.put("memberStatus",member?"MEMBER":"NON_MEMBER");
+        result.put("memberGrade",member?str(profile,"memberGrade"):"");
+        result.put("memberLinkStatus",!verified?"PHONE_REQUIRED":pid.isBlank()||str(account,"membershipLinkRule").equals("REVIEW_REQUIRED")?"REVIEW_REQUIRED":bool(profile,"memberVerified")?"LINKED":"NOT_FOUND");
         result.put("memberLinkRule",str(account,"membershipLinkRule"));
-        String home=verified&&bool(profile,"memberVerified")?str(profile,"originalStoreId"):"";
+        String home=member?str(profile,"originalStoreId"):"";
         var stores=home.isBlank()?List.<Map<String,Object>>of():d.rows("SELECT id,name FROM store WHERE id=?",home);
         result.put("memberStoreId",stores.isEmpty()?"":home);result.put("memberStoreName",stores.isEmpty()?"":str(stores.get(0),"name"));
         result.put("crossStoreBookingSupported",true);

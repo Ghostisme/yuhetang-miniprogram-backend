@@ -35,7 +35,54 @@ class Ku52MemberSync {
     @Scheduled(fixedDelayString="${app.ku52.scan-delay-ms:60000}",initialDelayString="${app.ku52.scan-initial-delay-ms:10000}")
     void scanCustomers(){
         if(!enabled()||!source.ku52())return;
-        try{enqueueCustomers();}catch(RuntimeException e){log.warn("KU52 automatic queue scan failed; next scan will retry ({})",e.getClass().getSimpleName());}
+        try{
+            int confirmed=reconcileMemberships();
+            if(confirmed>0)log.info("KU52 membership reconciliation confirmed {} customer profiles; existing financial data preserved",confirmed);
+            enqueueCustomers();
+        }catch(RuntimeException e){log.warn("KU52 automatic queue scan failed; next scan will retry ({})",e.getClass().getSimpleName());}
+    }
+    /** A successfully validated source card is membership evidence, even at zero balance.
+     *  A search hit, login success, pending job or consumption alone is not evidence.
+     *  Keep this separate from phone authorization and from ownership of financial rows. */
+    private static final String MEMBERSHIP_EVIDENCE="p.member_verified=FALSE AND EXISTS(SELECT 1 FROM ku52_member_card c WHERE c.customer_profile_id=p.id) AND EXISTS(SELECT 1 FROM ku52_sync_job j WHERE j.customer_profile_id=p.id AND j.last_success<>'')";
+    private boolean promoteMembershipLocked(String customer){
+        if(!source.ku52())return false;
+        var rows=d.rows("SELECT p.id,p.phone FROM customer_profile p WHERE p.id=? AND "+MEMBERSHIP_EVIDENCE,customer);
+        if(rows.isEmpty())return false;
+        if(d.update("UPDATE customer_profile SET member_verified=TRUE WHERE id=? AND member_verified=FALSE",customer)!=1)return false;
+        d.update("INSERT INTO audit_log VALUES(?,?,?,?,?,?,?,?)",id(),"system","酷鼠会员身份校正",null,
+            "customer.member-source-confirm",customer,"依据已成功核验且关联本档案的酷鼠会员卡确认身份；不变更手机号、归属门店、余额或消费记录",now());
+        return true;
+    }
+    /** Repair old successful snapshots in bounded batches, without another KU52 request. */
+    int reconcileMemberships(){
+        if(!source.ku52())return 0;
+        var candidates=d.rows("SELECT p.id FROM customer_profile p WHERE "+MEMBERSHIP_EVIDENCE+" ORDER BY p.id LIMIT 500");
+        if(candidates.isEmpty())return 0;
+        return tx.execute(status->{
+            MemberMatching.lock(d);
+            int count=0;var phones=new LinkedHashSet<String>();
+            for(var row:candidates){
+                String customer=str(row,"id");
+                if(promoteMembershipLocked(customer)){count++;phones.add(str(d.one("SELECT phone FROM customer_profile WHERE id=?",customer),"phone"));}
+            }
+            MemberMatching.refreshAfterImport(d,phones);
+            return count;
+        });
+    }
+    /** Existing authorized mini-program sessions get the correction on the next read. */
+    boolean reconcileMembership(String customer){
+        if(!source.ku52()||customer.isBlank()||d.count("SELECT COUNT(*) FROM customer_profile p WHERE p.id=? AND "+MEMBERSHIP_EVIDENCE,customer)==0)return false;
+        return Boolean.TRUE.equals(tx.execute(status->{
+            MemberMatching.lock(d);boolean changed=promoteMembershipLocked(customer);
+            if(changed)MemberMatching.refreshAfterImport(d,Set.of(str(d.one("SELECT phone FROM customer_profile WHERE id=?",customer),"phone")));
+            return changed;
+        }));
+    }
+    void reconcileIdentityMembership(String identity){
+        if(!source.ku52())return;
+        var rows=d.rows("SELECT customer_profile_id FROM customer_account WHERE identity_id=?",identity);
+        if(!rows.isEmpty())reconcileMembership(str(rows.get(0),"customerProfileId"));
     }
     int enqueueCustomers(){
         if(!enabled()||!source.ku52())return 0;
@@ -176,6 +223,7 @@ class Ku52MemberSync {
             }
             // Missing source orders do not imply deletion. Retain previous pages and immutable local ledgers.
             d.update("UPDATE ku52_sync_job SET state='READY',next_due=?,lease_until=0,lease_token='',last_success=?,last_error='',source_total_fen=?,history_complete=? WHERE customer_profile_id=?",nextDaily(Instant.now()).toEpochMilli(),at,total,bool(in,"historyComplete"),customer);
+            if(promoteMembershipLocked(customer))MemberMatching.refreshAfterImport(d,Set.of(str(profile,"phone")));
             return Map.of("state","READY","cards",cards.size(),"orders",orders.size());
         });
     }

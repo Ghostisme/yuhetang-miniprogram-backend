@@ -13,8 +13,8 @@ import static com.yuwatang.reservation.Data.*;
 @Service
 class MemberWallets {
     static final long MAX_FEN=999_999_999L;
-    final Data d; final TransactionTemplate tx; final Ku52MemberSync sync; final MemberDataSource source;
-    MemberWallets(Data d,PlatformTransactionManager tm,Ku52MemberSync sync,MemberDataSource source){this.d=d;this.sync=sync;this.source=source;tx=new TransactionTemplate(tm);tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);}
+    final Data d; final TransactionTemplate tx; final Ku52MemberSync sync; final MemberDataSource source; final MemberMatching matching;
+    MemberWallets(Data d,PlatformTransactionManager tm,Ku52MemberSync sync,MemberDataSource source,MemberMatching matching){this.d=d;this.sync=sync;this.source=source;this.matching=matching;tx=new TransactionTemplate(tm);tx.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);}
     static long fen(Map<String,?> in,boolean zero){
         String value=text(in,"amount",1,16);
         if(!value.matches("(?:0|[1-9][0-9]{0,7})(?:\\.[0-9]{1,2})?"))throw error(400,"金额请填写最多两位小数的人民币元。");
@@ -24,10 +24,12 @@ class MemberWallets {
     static long number(Map<String,?> row,String key){return ((Number)row.get(key)).longValue();}
     static String yuan(long fen){return BigDecimal.valueOf(fen,2).toPlainString();}
     Map<String,Object> verified(String identity){
+        matching.refresh(identity);
+        sync.reconcileIdentityMembership(identity);
         var rows=d.rows("SELECT a.*,p.phone FROM customer_account a LEFT JOIN customer_profile p ON p.id=a.customer_profile_id WHERE a.identity_id=?",identity);
         if(rows.isEmpty()||MemberPhone.authorized(rows.get(0)).isBlank())throw error(409,"请先在个人资料中授权手机号，以核实会员账户。");
         var row=rows.get(0);
-        if(str(row,"customerProfileId").isBlank())throw error(409,"手机号已授权，会员关联尚待核实。请联系门店提供完整会员号或卡号，核实前不展示其他档案的余额与消费记录。");
+        if(str(row,"customerProfileId").isBlank()||str(row,"membershipLinkRule").equals("REVIEW_REQUIRED"))throw error(409,"手机号已授权，会员关联尚待核实。请联系门店提供完整会员号或卡号，核实前不展示其他档案的余额与消费记录。");
         row.put("phone",MemberPhone.authorized(row));return row;
     }
     List<Map<String,Object>> accounts(String pid,String store,boolean internal){
@@ -36,6 +38,7 @@ class MemberWallets {
         return rows;
     }
     Map<String,Object> lookup(String pid,String store,boolean internal){
+        sync.reconcileMembership(pid);
         boolean member=bool(d.one("SELECT member_verified FROM customer_profile WHERE id=?",pid),"memberVerified");
         var accounts=new ArrayList<>(source.ku52()?sync.accounts(pid,store,true):accounts(pid,store,internal));
         if(!source.ku52())accounts.addAll(sync.accounts(pid,store));var syncInfo=sync.status(pid);
