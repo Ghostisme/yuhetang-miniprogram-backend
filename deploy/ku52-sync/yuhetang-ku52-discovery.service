@@ -1,0 +1,15 @@
+[Unit]
+Description=KU52 new member discovery, date-filtered and restartable
+After=network-online.target yuhetang-ku52-sync.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/yuhetang-ku52-sync
+ExecStart=/opt/yuhetang-ku52-sync/.venv/bin/python -B /opt/yuhetang-ku52-sync/member_discovery.py --config /etc/yuhetang-ku52-sync/config.json --settings /etc/yuhetang-ku52-sync/member-discovery.json --max-pages 40 --max-run-seconds 600
+TimeoutStartSec=1300
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/etc/yuhetang-ku52-sync

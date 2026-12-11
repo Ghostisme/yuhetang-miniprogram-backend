@@ -1,0 +1,13 @@
+[Unit]
+Description=Discover new KU52 members daily at midnight Shanghai time
+
+[Timer]
+OnCalendar=*-*-* 00:00:00 Asia/Shanghai
+Persistent=true
+# Retry bounded unfinished pages; after daily success this only checks local checkpoints.
+OnUnitInactiveSec=5min
+AccuracySec=1s
+Unit=yuhetang-ku52-discovery.service
+
+[Install]
+WantedBy=timers.target
