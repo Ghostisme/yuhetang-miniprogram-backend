@@ -278,6 +278,10 @@ def load_config(path):
 
 async def run(config, max_jobs, max_run_seconds=600):
     from contextlib import AsyncExitStack
+    auth = None
+    if config.get('state'):
+        from session_auth import SessionAuth
+        auth = SessionAuth(config)
     completed = 0
     deadline = monotonic() + max_run_seconds
     async with AsyncExitStack() as stack:
@@ -293,17 +297,42 @@ async def run(config, max_jobs, max_run_seconds=600):
             result = {key: job[key] for key in ('customerProfileId', 'leaseToken')}
             started = monotonic()
             try:
+                if auth and auth.configured() and auth.blocked():
+                    raise NeedsLogin('SERVER_LOGIN_PAUSED')
                 if query is None:
                     query = await stack.enter_async_context(MemberQuery(config))
                 data = await asyncio.wait_for(collect(config, str(job['phone']), query), timeout=120)
             except NeedsLogin:
                 data = {'state': 'LOGIN_REQUIRED'}
+                if auth and auth.configured():
+                    try:
+                        # Dispose the invalid connection/token before a normal sign-in.
+                        await stack.aclose()
+                        query = None
+                        if await auth.recover():
+                            try:
+                                query = await stack.enter_async_context(MemberQuery(config))
+                                data = await asyncio.wait_for(collect(config, str(job['phone']), query), timeout=120)
+                            except NeedsLogin:
+                                auth.reject_new_session()
+                            except Exception as exc:
+                                print('COLLECT_FAILED type=' + type(exc).__name__, flush=True)
+                                data = {'state': 'ERROR'}
+                    except Exception as exc:
+                        # Authentication errors never expose passwords, cookies or source HTML.
+                        print('AUTH_FAILED type=' + type(exc).__name__, flush=True)
+                        data = {'state': 'LOGIN_REQUIRED'}
             except AccessStopped:
                 data = {'state': 'ERROR'}
             except Exception as exc:
                 # Exception text can contain source URLs, names and browser cookies.
                 print('COLLECT_FAILED type=' + type(exc).__name__, flush=True)
                 data = {'state': 'ERROR'}
+            if auth and data['state'] in ('READY', 'NO_MATCH'):
+                try:
+                    auth.confirm_success()
+                except Exception as exc:
+                    print('AUTH_STATUS_FAILED type=' + type(exc).__name__, flush=True)
             result.update(data)
             try:
                 outcome = api(config, 'complete', result)

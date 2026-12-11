@@ -5,7 +5,7 @@ YHT_SYNC_SOURCE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 test -s /etc/yuhetang-ku52-sync/config.json
 test -s /etc/yuhetang-ku52-sync/browser-state.json || { echo 'STOP: private source browser session is missing. See README.md.'; exit 1; }
 install -d -m 0700 /opt/yuhetang-ku52-sync
-for YHT_SYNC_FILE in worker.py ku52_export.py ku52_data.py requirements.txt stores.json; do
+for YHT_SYNC_FILE in worker.py session_auth.py authctl.py ku52_export.py ku52_data.py requirements.txt stores.json; do
   install -m 0600 "$YHT_SYNC_SOURCE/$YHT_SYNC_FILE" "/opt/yuhetang-ku52-sync/$YHT_SYNC_FILE"
 done
 if ! command -v python3 >/dev/null; then

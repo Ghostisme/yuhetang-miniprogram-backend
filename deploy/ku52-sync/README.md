@@ -54,14 +54,25 @@ sudo /opt/yuhetang-ku52-sync/.venv/bin/python -B /opt/yuhetang-ku52-sync/worker.
 
 ## 登录会话过期
 
-看到 `LOGIN_REQUIRED` 时，在原系统重新正常登录，更新专用浏览器状态文件，上传后执行：
+推荐启用服务器自动续登（仅配置一次账号；不影响记账来源、每日计划、会员或小程序版本）：
 
 ```bash
-sudo python3 -B member-sync/configure.py --session /home/ubuntu/yuhetang-ku52-browser-state.json
-sudo systemctl start yuhetang-ku52-sync.service
+sudo /opt/yuhetang-ku52-sync/.venv/bin/python -B /opt/yuhetang-ku52-sync/authctl.py configure
+sudo /opt/yuhetang-ku52-sync/.venv/bin/python -B /opt/yuhetang-ku52-sync/authctl.py status
 ```
 
-若任务未到下一次更新时间会暂时显示 `IDLE`，等待定时器即可。仅替换登录状态而内部凭证未变化时，无需重新发布小程序或重建 Java。源系统限制访问时停止该批读取并保留数据，不绕过登录或验证。
+前提：先通过独立自动续登更新包安装 `authctl.py`、`session_auth.py` 和配套 worker。没有配置自动续登时保留旧的手工会话模式。密码只在服务器终端隐藏输入，保存至私有目录 `auto-login.json`，权限 0600；不进入 Java 环境、前端、代码仓库或日志。
+
+普通登录过期：自动使用正常登录表单重新登录，然后重试同一客户。`SESSION_SAVED` 只表示已保存新会话，必须后续会员查询成功才记 `READY`。网络错误按 5/15/60 分钟退避；验证码、设备确认或未完成登录会记为 `ACTION_REQUIRED`，停止自动提交密码。管理员完成正常验证、更新私有会话后会自动重新检查；也可显式运行 `authctl.py retry` 进行一次受控重试。
+
+浏览器仅在需要续登时短暂启动，日常仍为快速 HTTP 查询。不需要保持本地电脑或浏览器开启，也不需要更新小程序。查看状态和日志：
+
+```bash
+sudo /opt/yuhetang-ku52-sync/.venv/bin/python -B /opt/yuhetang-ku52-sync/authctl.py status
+sudo journalctl -u yuhetang-ku52-sync.service -n 40 --no-pager
+```
+
+一次性安全确认不能由重启服务代替。不使用验证码绕过，保留已有成功数据，不把失效查询显示为 0 元。手工更新会话使用专用恢复脚本，不再重复运行会改动业务配置的首次 `configure.py`。
 
 ## 数据与服务位置
 
