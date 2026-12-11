@@ -71,6 +71,43 @@ class StoreServiceImportsIntegrationTest {
         var first=row("same-id","门店甲商品");first.put("storeId","yuyao");var second=row("same-id","门店乙商品");second.put("storeId","bai-le-men");
         var saved=commit(hq,workbook(List.of(first,second),true),"FILE",List.of());assertEquals(2,integer(saved,"storeCount",0));assertEquals("门店甲商品",str(d.object(raw("yuyao","same-id").get("profileJson")),"name"));assertEquals("门店乙商品",str(d.object(raw("bai-le-men","same-id").get("profileJson")),"name"));
     }
+    @Test void contentOnlyImportUpdatesStepsAndOrderedDetailImagesWithoutChangingOtherFields()throws Exception{
+        var original=row("detail","肩颈养护");original.put("enabled","false");commit(hq,workbook(List.of(original),false),"SELECTED",List.of("yuyao","bai-le-men"));
+        var before=d.object(raw("yuyao","detail").get("profileJson"));before.put("priceFen",16800);before.put("extension",Map.of("keep",true));
+        d.update("UPDATE store_service SET profile_json=? WHERE store_id='yuyao' AND service_id='detail'",d.stringify(before));
+        var other=raw("bai-le-men","detail");
+        var row=new LinkedHashMap<String,Object>(Map.of("id","detail","storeId","yuyao","steps"," 沟通需求 \r\n\r\n体验养护\n沟通需求 ",
+            "detailImages"," /uploads/second.png\n/media/first.webp\n/uploads/second.png "));
+        byte[] updated=workbook(List.of(row),true);
+        var plan=preview(hq,updated,"FILE",List.of());assertEquals(1,integer(plan,"updated",0));assertEquals(before,d.object(raw("yuyao","detail").get("profileJson")));
+        var expectedSteps=List.of("沟通需求","体验养护","沟通需求");var expectedImages=List.of("/uploads/second.png","/media/first.webp");
+        var view=catalog.collection(plan,"rows").get(0);assertEquals(expectedSteps,view.get("steps"));assertEquals(expectedImages,view.get("detailImages"));assertEquals(false,view.get("enabled"));
+        call(hq,updated,"FILE",List.of(),true,str(plan,"previewToken"),200);
+        before.put("steps",expectedSteps);before.put("detailImages",expectedImages);
+        assertEquals(before,d.object(raw("yuyao","detail").get("profileJson")));assertEquals(other,raw("bai-le-men","detail"));
+        assertEquals(1,integer(commit(hq,updated,"FILE",List.of()),"skipped",0));
+        row.put("steps","【清空】");row.put("detailImages","");commit(hq,workbook(List.of(row),true),"FILE",List.of());
+        before.put("steps",List.of());assertEquals(before,d.object(raw("yuyao","detail").get("profileJson")));
+        row.put("steps","");row.put("detailImages","【清空】");commit(hq,workbook(List.of(row),true),"FILE",List.of());
+        before.put("detailImages",List.of());assertEquals(before,d.object(raw("yuyao","detail").get("profileJson")));
+    }
+    @Test void invalidOptionalContentAndUnknownIdFailBeforeAnyWrites()throws Exception{
+        var ok=row("good","有效品项");ok.put("steps","沟通需求\n体验");
+        var bad=row("bad","无效品项");
+        for(String url:List.of("/uploads/../test.jpg","https://example.com/img.png","/uploads/x.svg","/media/%2e%2e/x.jpg","/uploads/a.jpg?x=1")){
+            bad.put("detailImages",url);
+            var bytes=workbook(List.of(ok,bad),true);var plan=preview(hq,bytes,"SELECTED",List.of("yuyao"));
+            assertEquals(false,plan.get("valid"));assertTrue(str(plan,"errors").contains("第3行"));call(hq,bytes,"SELECTED",List.of("yuyao"),true,"",400);
+        }
+        bad.put("detailImages","");bad.put("steps",String.join("\n",Collections.nCopies(21,"步骤")));
+        assertEquals(false,preview(hq,workbook(List.of(bad),true),"SELECTED",List.of("yuyao")).get("valid"));
+        bad.put("steps","字".repeat(301));assertEquals(false,preview(hq,workbook(List.of(bad),true),"SELECTED",List.of("yuyao")).get("valid"));
+        bad.put("steps","");bad.put("detailImages",String.join("\n",java.util.stream.IntStream.range(0,13).mapToObj(n->"/uploads/"+n+".jpg").toList()));
+        assertEquals(false,preview(hq,workbook(List.of(bad),true),"SELECTED",List.of("yuyao")).get("valid"));
+        var missing=new LinkedHashMap<String,Object>(Map.of("id","missing","steps","步骤"));
+        assertEquals(false,preview(hq,workbook(List.of(missing),true),"SELECTED",List.of("yuyao")).get("valid"));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM store_service"));
+    }
     @Test void branchPermissionAllowsOnlyOwnCatalogAndKeepsHeadquartersImportsProtected()throws Exception{
         byte[] bytes=workbook(List.of(row("branch-item","本店商品")),false);
         assertEquals(true,preview(branch,bytes,"SELECTED",List.of("yuyao")).get("valid"));commit(branch,bytes,"SELECTED",List.of("yuyao"));

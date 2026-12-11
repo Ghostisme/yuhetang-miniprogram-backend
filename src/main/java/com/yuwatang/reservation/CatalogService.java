@@ -20,6 +20,7 @@ public class CatalogService {
     synchronized Map<String,Object> site(){return d.object(publicSite.get("site",key->d.stringify(buildSite())));}
     Map<String,Object> buildSite(){
         var row=d.one("SELECT * FROM site_config WHERE id='brand'");var site=d.object(row.get("publishedJson"));site.put("version",row.get("revision"));
+        site.put("about",AboutContent.read(site));
         var overrides=d.rows("SELECT * FROM store_service");var brand=collection(site,"services");
         site.put("stores",d.rows("SELECT * FROM store WHERE enabled=TRUE ORDER BY name").stream().map(s->{var profile=d.object(s.get("profileJson"));profile.put("services",mergeServices(s,brand,overrides.stream().filter(o->str(s,"id").equals(str(o,"storeId"))).toList(),true));return profile;}).toList());
         site.remove("assetLibrary");site.remove("sharedLookupEnabled");return site;
@@ -63,8 +64,11 @@ public class CatalogService {
         a.store(storeId);locks.acquire("store:"+storeId);invalidateSite();d.one("SELECT id FROM store WHERE id=? FOR UPDATE",storeId);boolean create=serviceId.isBlank();Map<String,Object> previous=null;
         if(!create){previous=storeServices(storeId,false).stream().filter(s->serviceId.equals(str(s,"id"))).findFirst().orElseThrow(()->error(404,"本店项目不存在。"));if(integer(input,"version",-1)!=integer(previous,"version",0))throw error(409,"项目已被其他人更新，请刷新后再保存。");}
         String sid=create?"svc-"+id():serviceId;boolean custom=create||"STORE".equals(str(previous,"source"));
-        Map<String,Object> p=new LinkedHashMap<>();for(String field:List.of("name","english","subtitle","category","duration","image","tag","description"))p.put(field,text(input,field,field.equals("name")?1:0,field.equals("description")?3000:field.equals("image")?300:100));
-        p.put("steps",d.strings(input.get("steps")));if(d.strings(p.get("steps")).size()>20||d.strings(p.get("steps")).stream().anyMatch(s->s.length()>300))throw error(400,"项目流程最多20条，每条不超过300字。");
+        Map<String,Object> p=previous==null?new LinkedHashMap<>():new LinkedHashMap<>(previous);
+        for(String key:List.of("id","storeId","source","brandEnabled","overridden","version"))p.remove(key);
+        for(String field:List.of("name","english","subtitle","category","duration","image","tag","description"))p.put(field,text(input,field,field.equals("name")?1:0,field.equals("description")?3000:field.equals("image")?300:100));
+        for(String key:ServiceContentFields.IMPORT_COLUMNS)if(input.containsKey(key))p.put(key,ServiceContentFields.list(key,input.get(key)));
+        p.putIfAbsent("steps",List.of());
         int order=integer(input,"sortOrder",0);if(order<0||order>9999)throw error(400,"排序应为0至9999。");p.put("sortOrder",order);p.put("enabled",bool(input,"enabled"));AdminService.safeImages(p);
         if(!custom&&bool(input,"enabled")&&!bool(previous,"brandEnabled"))throw error(409,"总部已停用该品牌项目，请先由总部开放。");
         int version=previous==null?1:integer(previous,"version",0)+1;

@@ -124,8 +124,32 @@ class AdminService {
         d.update("UPDATE therapist SET enabled=FALSE,profile_json=? WHERE id=?",d.stringify(profile),tid);
         d.audit(a,store,"therapist.delete",tid,"删除调理师："+str(previous,"name")+"；保留历史预约记录");
     }
-    Map<String,Object> content(Admin a){if(!a.hq())return catalog.site();var row=d.one("SELECT * FROM site_config WHERE id='brand'");var draft=d.object(row.get("draftJson"));draft.put("version",row.get("revision"));return draft;}
-    @Transactional public Map<String,Object> saveContent(Admin a,Map<String,Object> input,boolean publish){hq(a);catalog.invalidateSite();var row=d.one("SELECT * FROM site_config WHERE id='brand' FOR UPDATE");int revision=integer(row,"revision",0);if(integer(input,"version",-1)!=revision)throw error(409,"内容已被其他人修改，请刷新后再保存。");Map<String,Object> source=publish&&!a.permissions().contains("content:write")?d.object(row.get("draftJson")):input;Map<String,Object> site=new LinkedHashMap<>();for(String k:List.of("brandName","brandEnglish","tagline","theme","hero","brandStory","contact","sections","services","products","galleryGroups","customerServiceEnabled"))site.put(k,source.get(k));text(site,"brandName",1,30);text(site,"brandStory",0,10000);if(!Set.of("sage","sand","ink").contains(str(site,"theme")))throw error(400,"请选择预置配色。");if(!(site.get("hero") instanceof Map<?,?>))throw error(400,"请完善首页封面。");Set<String> ids=new HashSet<>();for(var s:catalog.collection(site,"services")){String id=text(s,"id",1,64);if(!ids.add(id))throw error(400,"项目编号重复。");text(s,"name",1,60);text(s,"description",0,3000);}if(publish&&ids.isEmpty())throw error(400,"发布前请至少配置一个服务项目。");safeImages(site);site.put("assetLibrary",d.object(row.get("publishedJson")).getOrDefault("assetLibrary",List.of()));site.put("version",revision+1);site.put("stores",catalog.site().get("stores"));if(publish)d.update("UPDATE site_config SET revision=revision+1,published_json=?,draft_json=? WHERE id='brand'",d.stringify(site),d.stringify(site));else d.update("UPDATE site_config SET revision=revision+1,draft_json=? WHERE id='brand'",d.stringify(site));d.audit(a,null,publish?"content.publish":"content.draft","brand","版本="+(revision+1));return site;}
+    Map<String,Object> content(Admin a){if(!a.hq())return catalog.site();var row=d.one("SELECT * FROM site_config WHERE id='brand'");var draft=d.object(row.get("draftJson"));draft.put("version",row.get("revision"));draft.put("about",AboutContent.read(draft));return draft;}
+    @Transactional public Map<String,Object> saveContent(Admin a,Map<String,Object> input,boolean publish){
+        hq(a);catalog.invalidateSite();var row=d.one("SELECT * FROM site_config WHERE id='brand' FOR UPDATE");
+        int revision=integer(row,"revision",0);
+        if(integer(input,"version",-1)!=revision)throw error(409,"内容已被其他人修改，请刷新后再保存。");
+        Map<String,Object> source=publish&&!a.permissions().contains("content:write")?d.object(row.get("draftJson")):input;
+        Map<String,Object> site=new LinkedHashMap<>();
+        for(String k:List.of("brandName","brandEnglish","tagline","theme","hero","brandStory","contact","sections","services","products","galleryGroups","customerServiceEnabled"))site.put(k,source.get(k));
+        site.put("about",AboutContent.saved(source,d.object(row.get("draftJson"))));
+        text(site,"brandName",1,30);text(site,"brandStory",0,10000);
+        if(!Set.of("sage","sand","ink").contains(str(site,"theme")))throw error(400,"请选择预置配色。");
+        if(!(site.get("hero") instanceof Map<?,?>))throw error(400,"请完善首页封面。");
+        Set<String> ids=new HashSet<>();List<Map<String,Object>> services=new ArrayList<>();
+        for(var existing:catalog.collection(site,"services")){
+            var item=new LinkedHashMap<>(existing);String id=text(item,"id",1,64);
+            if(!ids.add(id))throw error(400,"项目编号重复。");
+            text(item,"name",1,60);text(item,"description",0,3000);ServiceContentFields.normalize(item);services.add(item);
+        }
+        site.put("services",services);
+        if(publish&&ids.isEmpty())throw error(400,"发布前请至少配置一个服务项目。");
+        safeImages(site);site.put("assetLibrary",d.object(row.get("publishedJson")).getOrDefault("assetLibrary",List.of()));
+        site.put("version",revision+1);site.put("stores",catalog.site().get("stores"));
+        if(publish)d.update("UPDATE site_config SET revision=revision+1,published_json=?,draft_json=? WHERE id='brand'",d.stringify(site),d.stringify(site));
+        else d.update("UPDATE site_config SET revision=revision+1,draft_json=? WHERE id='brand'",d.stringify(site));
+        d.audit(a,null,publish?"content.publish":"content.draft","brand","版本="+(revision+1));return site;
+    }
     static void safeImages(Object obj){if(obj instanceof Map<?,?> map)for(var e:map.entrySet()){if(Set.of("image","url").contains(e.getKey())&&e.getValue() instanceof String value){if(!value.isBlank()&&(!(value.startsWith("/media/")||value.startsWith("/uploads/"))||value.contains("..")||value.contains("\\")))throw error(400,"图片须从授权素材库选择。");}else safeImages(e.getValue());}else if(obj instanceof Collection<?> list)for(var v:list)safeImages(v);}
     Map<String,Object> customers(Admin a,String requested,int page){return customers(a,Map.of("storeId",requested,"page",String.valueOf(page)));}
     Map<String,Object> customers(Admin a,Map<String,String> filters){return new CustomerDirectory(d).list(scope(a,filters.get("storeId")),filters);}

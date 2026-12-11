@@ -45,9 +45,14 @@ class FilesApi {
         "stores",List.of("id","name","district","address","phone","hours","image"),
         "services",List.of("id","name","subtitle","category","duration","image","description","enabled"));
     List<String> headers(String kind){var h=HEADERS.get(kind);if(h==null)throw error(404,"导入类型不存在。");return h;}
-    @GetMapping("/imports/{kind}/template") @Permit("imports:write")ResponseEntity<byte[]> template(HttpServletRequest r,@PathVariable String kind)throws IOException{AdminService.hq(auth.admin(r));return workbook("裕和堂-"+kind+"-模板.xlsx",headers(kind),List.of());}
+    static List<String> serviceTemplateHeaders(){
+        var header=new ArrayList<>(HEADERS.get("services"));header.addAll(ServiceContentFields.IMPORT_COLUMNS);return List.copyOf(header);
+    }
+    @GetMapping("/imports/{kind}/template") @Permit("imports:write")ResponseEntity<byte[]> template(HttpServletRequest r,@PathVariable String kind)throws IOException{AdminService.hq(auth.admin(r));return workbook("裕和堂-"+kind+"-模板.xlsx",kind.equals("services")?serviceTemplateHeaders():headers(kind),List.of());}
     List<Map<String,Object>> parse(MultipartFile file,List<String> headers)throws IOException{
-        return parse(file,headers,headers.equals(HEADERS.get("members"))?List.of("phoneStatus","contactNote"):null);
+        var optional=headers.equals(HEADERS.get("members"))?List.of("phoneStatus","contactNote"):
+            headers.equals(HEADERS.get("services"))?ServiceContentFields.IMPORT_COLUMNS:null;
+        return parse(file,headers,optional);
     }
     List<Map<String,Object>> parse(MultipartFile file,List<String> headers,List<String> optionalColumns)throws IOException{
         if(file.isEmpty()||file.getSize()>5*1024*1024)throw error(400,"请选择5MB内的xlsx资料表。");
@@ -74,7 +79,14 @@ class FilesApi {
         return rows;
     }
     static boolean flag(Map<String,Object> row,String key,boolean fallback){String s=str(row,key);if(s.isBlank())return fallback;if(!Set.of("true","false","1","0","是","否").contains(s))throw error(400,key+"须填写true/false或是/否");return Set.of("true","1","是").contains(s);}
-    @PostMapping("/imports/{kind}") @Permit("imports:write") @Transactional(isolation=Isolation.READ_COMMITTED) public Map<String,Object> importData(HttpServletRequest r,@PathVariable String kind,@RequestParam(defaultValue="false")boolean commit,@RequestPart MultipartFile file)throws IOException{var a=auth.admin(r);AdminService.hq(a);var rows=parse(file,headers(kind));List<String> errors=new ArrayList<>();Set<String> unique=new HashSet<>();if(rows.isEmpty())errors.add("请至少填写一行资料。");for(var row:rows)try{String name=text(row,"name",1,60);if(kind.equals("members")){catalog.store(text(row,"storeId",1,64));flag(row,"memberVerified",false);text(row,"memberGrade",0,60);new CustomerRecords(d).validateImport(row,unique);}
+    @PostMapping("/imports/{kind}") @Permit("imports:write") @Transactional(isolation=Isolation.READ_COMMITTED) public Map<String,Object> importData(HttpServletRequest r,@PathVariable String kind,@RequestParam(defaultValue="false")boolean commit,@RequestPart MultipartFile file)throws IOException{
+        var a=auth.admin(r);AdminService.hq(a);var rows=parse(file,headers(kind));List<String> errors=new ArrayList<>();Set<String> unique=new HashSet<>();
+        var draft=kind.equals("services")?admin.content(a):Map.<String,Object>of();
+        var brandItems=new LinkedHashMap<String,Map<String,Object>>();
+        for(var item:catalog.collection(draft,"services"))brandItems.put(str(item,"id"),new LinkedHashMap<>(item));
+        if(rows.isEmpty())errors.add("请至少填写一行资料。");for(var row:rows)try{
+            if(!kind.equals("services"))text(row,"name",1,60);
+            if(kind.equals("members")){catalog.store(text(row,"storeId",1,64));flag(row,"memberVerified",false);text(row,"memberGrade",0,60);new CustomerRecords(d).validateImport(row,unique);}
             else if(kind.equals("therapists")){
                 String id=text(row,"id",1,64),sid=text(row,"storeId",1,64);
                 if(!id.matches("[A-Za-z0-9_-]+"))throw error(400,"调理师资料编号仅支持字母数字横线下划线");
@@ -92,7 +104,21 @@ class FilesApi {
                 if(!unique.add(id))throw error(400,"调理师资料编号重复");
             }
             else if(kind.equals("stores")){AdminService.validateStoreImport(row);if(!unique.add(str(row,"id")))throw error(400,"门店编号重复");}
-            else{String id=text(row,"id",1,64);if(!id.matches("[A-Za-z0-9_-]+"))throw error(400,"品项编号无效");text(row,"description",0,3000);admin.safeImages(row);flag(row,"enabled",true);if(!unique.add(id))throw error(400,"品项编号重复");}
+            else{
+                String id=text(row,"id",1,64);if(!id.matches("[A-Za-z0-9_-]+"))throw error(400,"品项编号无效");
+                if(!unique.add(id))throw error(400,"品项编号重复");
+                var changes=ServiceContentFields.importFields(row);
+                if(ServiceContentFields.contentOnly(row,changes)){
+                    var item=brandItems.get(id);if(item==null)throw error(400,"只更新步骤或详情图时，必须使用总部已有品项 ID。");
+                    item.putAll(changes);
+                }else{
+                    text(row,"name",1,60);text(row,"description",0,3000);AdminService.safeImages(row);
+                    var item=brandItems.computeIfAbsent(id,key->new LinkedHashMap<>(Map.of("id",key,"english","WELLNESS RITUAL","tag","门店养护","steps",List.of("到店沟通","细致养护"))));
+                    for(String key:headers(kind))if(!key.equals("enabled"))item.put(key,row.get(key));
+                    item.put("enabled",flag(row,"enabled",true));item.putAll(changes);
+                }
+                row.put("_serviceContent",changes);
+            }
         }catch(org.springframework.web.server.ResponseStatusException e){errors.add("第"+row.get("_row")+"行："+e.getReason());}
         if(errors.size()>100)errors=new ArrayList<>(errors.subList(0,100));if(commit&&!errors.isEmpty())throw error(400,"文件未通过预检，未写入任何资料："+errors.get(0));if(commit){if(kind.equals("members"))MemberMatching.lock(d);catalog.bookingLock();List<String> resources=new ArrayList<>();for(var row:rows){resources.add("store:"+str(row,"storeId"));if(kind.equals("members"))resources.addAll(new CustomerRecords(d).importResources(row));else resources.add("phone:"+str(row,"phone"));}catalog.guard(resources);if(kind.equals("members")){Set<String> checked=new HashSet<>();for(var row:rows)new CustomerRecords(d).validateImport(row,checked);}for(var row:rows){if(kind.equals("members")){new CustomerRecords(d).importRow(row,flag(row,"memberVerified",false));}
             else if(kind.equals("therapists")){
@@ -107,8 +133,15 @@ class FilesApi {
                 else d.update("UPDATE therapist SET name=?,profile_json=?,enabled=? WHERE id=?",row.get("name"),d.stringify(profile),enabled,id);
             }
             else if(kind.equals("stores")){admin.importStore(a,row);}
-        }if(kind.equals("members")){var phones=new LinkedHashSet<String>();for(var row:rows)phones.add(str(row,"_normalizedPhone"));MemberMatching.refreshAfterImport(d,phones);}if(kind.equals("services")){var content=admin.content(a);var items=new ArrayList<>(catalog.collection(content,"services"));for(var row:rows){String id=str(row,"id");Map<String,Object> item=new LinkedHashMap<>(items.stream().filter(s->id.equals(str(s,"id"))).findFirst().orElse(Map.of("id",id,"english","WELLNESS RITUAL","tag","门店养护","steps",List.of("到店沟通","细致养护"))));for(String key:headers(kind))if(!key.equals("enabled"))item.put(key,row.get(key));item.put("enabled",flag(row,"enabled",true));items.removeIf(s->id.equals(str(s,"id")));items.add(item);}content.put("services",items);admin.saveContent(a,content,false);}d.audit(a,null,"import."+kind,kind,"成功处理="+rows.size()+"；品项保存为草稿待发布");}
+        }if(kind.equals("members")){var phones=new LinkedHashSet<String>();for(var row:rows)phones.add(str(row,"_normalizedPhone"));MemberMatching.refreshAfterImport(d,phones);}
+        if(kind.equals("services")){draft.put("services",new ArrayList<>(brandItems.values()));admin.saveContent(a,draft,false);}d.audit(a,null,"import."+kind,kind,"成功处理="+rows.size()+(kind.equals("services")?"；品项保存为草稿待发布":""));}
         var warnings=rows.stream().filter(row->bool(row,"_phoneNeedsReview")).limit(100).map(row->"第"+row.get("_row")+"行：历史号码含感叹号，将保留原始号码并作为待核实档案导入，不自动关联微信或合并余额。").toList();
-        var preview=rows.stream().limit(8).map(row->{var view=new LinkedHashMap<>(row);view.keySet().removeIf(key->key.startsWith("_")&&!key.equals("_row"));if(row.containsKey("_originalPhone")){view.put("originalPhone",row.get("_originalPhone"));view.put("matchStatus",bool(row,"_phoneNeedsReview")?"待人工核实":"正常号码（关联时核对唯一性）");}return view;}).toList();
+        var preview=rows.stream().limit(8).map(row->{
+            var view=new LinkedHashMap<>(row);view.keySet().removeIf(key->key.startsWith("_")&&!key.equals("_row"));
+            if(row.containsKey("_originalPhone")){view.put("originalPhone",row.get("_originalPhone"));view.put("matchStatus",bool(row,"_phoneNeedsReview")?"待人工核实":"正常号码（关联时核对唯一性）");}
+            if(row.get("_serviceContent") instanceof Map<?,?> changes)for(String key:ServiceContentFields.IMPORT_COLUMNS)if(changes.containsKey(key))view.put(key,changes.get(key));
+            if(kind.equals("services")&&str(view,"name").isBlank()&&brandItems.containsKey(str(row,"id")))view.put("name",brandItems.get(str(row,"id")).get("name"));
+            return view;
+        }).toList();
         return Map.of("valid",errors.isEmpty(),"total",rows.size(),"errors",errors,"warnings",warnings,"reviewCount",rows.stream().filter(row->bool(row,"_phoneNeedsReview")).count(),"rows",preview,"imported",commit?rows.size():0,"servicesSavedAsDraft",kind.equals("services"));}
 }

@@ -16,8 +16,12 @@ import static com.yuwatang.reservation.Data.*;
 @Service
 class StoreServiceImports {
     static final List<String> HEADERS=FilesApi.HEADERS.get("services");
+    static final List<String> OPTIONAL_HEADERS;
     static final List<String> TEMPLATE_HEADERS;
-    static {var headers=new ArrayList<>(HEADERS);headers.add("storeId");TEMPLATE_HEADERS=List.copyOf(headers);}
+    static {
+        var optional=new ArrayList<>(ServiceContentFields.IMPORT_COLUMNS);optional.add(0,"storeId");OPTIONAL_HEADERS=List.copyOf(optional);
+        var headers=new ArrayList<>(HEADERS);headers.addAll(OPTIONAL_HEADERS);TEMPLATE_HEADERS=List.copyOf(headers);
+    }
     final Data d;final CatalogService catalog;
     StoreServiceImports(Data d,CatalogService catalog){this.d=d;this.catalog=catalog;}
     record Target(String store,Map<String,Object> row){}
@@ -60,28 +64,40 @@ class StoreServiceImports {
         for(var target:targets)try{
             var row=target.row();String store=target.store(),sid=text(row,"id",1,64);
             if(!sid.matches("[A-Za-z0-9_-]+"))throw error(400,"品项编号仅支持字母、数字、横线和下划线。");
-            String name=text(row,"name",1,60);
             if(!unique.add(store+"\n"+sid))throw error(400,"同一门店品项 ID 在文件中重复。");
-            String nameKey=store+"\n"+name.toLowerCase(Locale.ROOT),otherId=names.putIfAbsent(nameKey,sid);
-            if(otherId!=null&&!otherId.equals(sid))throw error(400,"同一门店同名品项使用了不同 ID，请核对。");
             var existing=current.get(store).stream().filter(item->sid.equals(str(item,"id"))).findFirst();
             if(current.get(store).stream().filter(item->sid.equals(str(item,"id"))).count()>1)throw error(400,"本店此编号对应多条项目，请先核对后导入。");
-            if(existing.isEmpty()&&current.get(store).stream().anyMatch(item->name.equalsIgnoreCase(str(item,"name"))))throw error(400,"本店已存在同名品项，请沿用已有品项 ID，避免重复新增。");
             Map<String,Object> before=existing.orElse(null);
+            var contentChanges=ServiceContentFields.importFields(row);
+            boolean contentOnly=ServiceContentFields.contentOnly(row,contentChanges);
+            if(contentOnly&&before==null)throw error(400,"只更新步骤或详情图时，必须使用本店已有品项 ID。");
+            String name=contentOnly?str(before,"name"):text(row,"name",1,60);
+            String nameKey=store+"\n"+name.toLowerCase(Locale.ROOT),otherId=names.putIfAbsent(nameKey,sid);
+            if(otherId!=null&&!otherId.equals(sid))throw error(400,"同一门店同名品项使用了不同 ID，请核对。");
+            if(before==null&&current.get(store).stream().anyMatch(item->name.equalsIgnoreCase(str(item,"name"))))throw error(400,"本店已存在同名品项，请沿用已有品项 ID，避免重复新增。");
             var saved=d.rows("SELECT * FROM store_service WHERE store_id=? AND service_id=?",store,sid);
             var base=before!=null?before:brand.stream().filter(item->sid.equals(str(item,"id"))).findFirst().orElse(Map.of());
             var profile=new LinkedHashMap<String,Object>(saved.isEmpty()?base:d.object(saved.get(0).get("profileJson")));
             for(String key:List.of("id","storeId","source","brandEnabled","overridden","version"))profile.remove(key);
-            profile.put("name",name);
-            for(String field:List.of("subtitle","category","duration","image","description"))profile.put(field,text(row,field,0,field.equals("description")?3000:field.equals("image")?300:100));
-            profile.put("enabled",FilesApi.flag(row,"enabled",true));AdminService.safeImages(profile);
             boolean custom=before==null||"STORE".equals(str(before,"source"));
-            if(!custom&&bool(profile,"enabled")&&!bool(before,"brandEnabled"))throw error(400,"总部品牌模板已停用，引用的门店品项不能单独上架。");
-            profile.putIfAbsent("english","");profile.putIfAbsent("tag","");profile.putIfAbsent("steps",List.of());profile.putIfAbsent("sortOrder",0);
-            boolean same=before!=null&&HEADERS.stream().filter(field->!field.equals("id")).allMatch(field->Objects.equals(before.getOrDefault(field,""),profile.get(field)));
+            if(!contentOnly){
+                profile.put("name",name);
+                for(String field:List.of("subtitle","category","duration","image","description"))profile.put(field,text(row,field,0,field.equals("description")?3000:field.equals("image")?300:100));
+                profile.put("enabled",FilesApi.flag(row,"enabled",true));AdminService.safeImages(profile);
+                if(!custom&&bool(profile,"enabled")&&!bool(before,"brandEnabled"))throw error(400,"总部品牌模板已停用，引用的门店品项不能单独上架。");
+            }
+            profile.putAll(contentChanges);
+            if(before==null){profile.putIfAbsent("english","");profile.putIfAbsent("tag","");profile.putIfAbsent("steps",List.of());profile.putIfAbsent("sortOrder",0);}
+            boolean same=before!=null
+                && (contentOnly||HEADERS.stream().filter(field->!field.equals("id")).allMatch(field->Objects.equals(before.getOrDefault(field,""),profile.get(field))))
+                && contentChanges.entrySet().stream().allMatch(entry->Objects.equals(before.get(entry.getKey()),entry.getValue()));
             String action=before==null?"新增":same?"跳过":"更新";
             changes.add(new Change(store,sid,custom,before==null?1:integer(before,"version",0)+1,!saved.isEmpty(),profile,action));
-            var view=new LinkedHashMap<String,Object>();view.put("storeId",store);view.put("storeName",str(d.object(profiles.get(store)),"name"));view.put("id",sid);view.put("name",name);view.put("action",action);view.put("enabled",profile.get("enabled"));preview.add(view);
+            var view=new LinkedHashMap<String,Object>();view.put("storeId",store);view.put("storeName",str(d.object(profiles.get(store)),"name"));view.put("id",sid);view.put("name",name);view.put("action",action);view.put("enabled",contentOnly?before.get("enabled"):profile.get("enabled"));
+            for(String key:ServiceContentFields.IMPORT_COLUMNS)if(row.containsKey(key)){
+                view.put(key,contentChanges.containsKey(key)?contentChanges.get(key):"留空，不覆盖");
+            }
+            preview.add(view);
         }catch(org.springframework.web.server.ResponseStatusException e){
             if(errors.size()<100)errors.add("第"+target.row().get("_row")+"行 / "+target.store()+"："+e.getReason());
         }
@@ -127,6 +143,6 @@ class StoreServiceImportsApi {
     @PostMapping("/api/admin/imports/store-services") @Permit("services:write")
     Map<String,Object> upload(HttpServletRequest request,@RequestPart MultipartFile file,@RequestParam(defaultValue="SELECTED")String mode,
             @RequestParam(required=false)List<String> storeIds,@RequestParam(defaultValue="false")boolean commit,@RequestParam(defaultValue="")String previewToken)throws IOException{
-        return imports.importItems(auth.admin(request),files.parse(file,StoreServiceImports.HEADERS,List.of("storeId")),mode,storeIds,commit,previewToken);
+        return imports.importItems(auth.admin(request),files.parse(file,StoreServiceImports.HEADERS,StoreServiceImports.OPTIONAL_HEADERS),mode,storeIds,commit,previewToken);
     }
 }

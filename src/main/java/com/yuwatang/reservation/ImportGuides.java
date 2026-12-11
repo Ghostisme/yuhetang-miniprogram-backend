@@ -35,8 +35,14 @@ class ImportGuides {
             var header=book.createCellStyle();header.cloneStyleFrom(text);header.setFillForegroundColor(IndexedColors.DARK_GREEN.getIndex());header.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             var font=book.createFont();font.setBold(true);font.setColor(IndexedColors.WHITE.getIndex());header.setFont(font);
             var sheet=book.getSheetAt(0);sheet.setAutoFilter(new CellRangeAddress(0,sheet.getLastRowNum(),0,headers.size()-1));
-            for(int c=0;c<headers.size();c++){sheet.setColumnWidth(c,Math.min(60,Math.max(20,headers.get(c).length()+4))*256);sheet.setDefaultColumnStyle(c,text);}
-            for(int r=1;r<=sheet.getLastRowNum();r++){sheet.getRow(r).setHeightInPoints(36);for(var cell:sheet.getRow(r))cell.setCellStyle(text);}
+            for(int c=0;c<headers.size();c++){
+                sheet.setColumnWidth(c,(ServiceContentFields.IMPORT_COLUMNS.contains(headers.get(c))?40:Math.min(60,Math.max(20,headers.get(c).length()+4)))*256);
+                sheet.setDefaultColumnStyle(c,text);
+            }
+            for(int r=1;r<=sheet.getLastRowNum();r++){
+                sheet.getRow(r).setHeightInPoints(headers.contains("steps")?48:36);
+                for(var cell:sheet.getRow(r))cell.setCellStyle(text);
+            }
             var help=book.createSheet("填写说明");help.setColumnWidth(0,26*256);help.setColumnWidth(1,20*256);help.setColumnWidth(2,12*256);help.setColumnWidth(3,70*256);help.setColumnWidth(4,35*256);
             int index=0;
             var title=help.createRow(index++);title.setHeightInPoints(28);cell(title,0,guide.title()+" · 导入填写示例",header);help.addMergedRegion(new CellRangeAddress(0,0,0,4));
@@ -89,19 +95,22 @@ class ImportGuides {
                 notes.add("已有门店的同名列会更新，请勿用示例覆盖正式门店。新门店默认关闭在线预约；导入后补全本店项目、规则和人员，再决定开放。");}
             case "services","store-services"->{boolean branch=kind.equals("store-services");title=branch?"门店品项资料":"总部品牌养护品项资料";fields=new ArrayList<>(List.of(
                 f("id","品牌品项 ID",true,"example-service-a","1～64 位字母、数字、横线或下划线；相同 ID 会更新草稿品项。"),
-                f("name","项目名称",true,"示例肩颈养护","1～60 个字符。"),
+                f("name","项目名称",false,"示例肩颈养护","新增或整行更新时必填，1～60 个字符。只更新步骤或详情图时留空。"),
                 f("subtitle","副标题",false,"舒缓日常紧绷","展示短句，可留空。"),
                 f("category","分类",false,"日常养护","填写便于展示和筛选的项目分类。"),
                 f("duration","展示时长",false,"60分钟","客户侧展示的时长文案。"),
-                f("image","图片地址",false,"/uploads/replace-with-your-image.jpg","填写实际上传后的图片路径或 HTTPS 图片地址。"),
+                f("image","封面图片地址",false,"/uploads/replace-with-your-image.jpg","填写素材库中的 /uploads/ 或 /media/ 图片路径；不用于详情图。"),
                 f("description","项目介绍",false,"示例介绍，请替换为审核后的正式项目说明。","最多 3000 个字符。"),
                 f("enabled","上架状态",false,"false","支持 true/false、1/0、是/否；留空为 true。未确认的项目建议填 false。")));
                 if(branch){
                     fields.set(0,f("id","门店品项 ID",true,"example-service-a","同一门店按 ID 新增或更新；不同门店可以使用同一 ID。更新已有项目请沿用其 ID，不能用新 ID 覆盖同名项目。"));
                     fields.add(f("storeId","所属门店 ID",false,"example-store","选择“按表格指定门店”时每行必填；批量导入到页面选定门店时留空。旧八列模板也能用于选定门店导入。"));
                     notes.add("总部可选择一家或多家门店批量导入同一份资料，也可按每行 storeId 分店导入。门店账号仅可导入本店，需要门店项目维护权限。预检不写数据，确认后直接保存到门店，无需发布总部草稿。");
-                    notes.add("按门店＋品项 ID 增量匹配；只更新表格中的展示字段及上下架状态，已有价格、步骤及其他扩展资料保留。任一行有错误或预检后资料发生变化，整批不保存。不改变门店独立或继承管理方式。");
-                }else notes.add("本模板保存总部品牌品项草稿，需在“品牌与内容”核对并发布。门店独立品项请选择“门店品项资料”导入。");}
+                    notes.add("按门店＋品项 ID 匹配，价格和其他扩展资料保留。任一行有错误或预检后资料发生变化，整批不保存。不改变门店独立或继承管理方式。");
+                }else notes.add("本模板保存总部品牌品项草稿，需在“品牌与内容”核对并发布。门店独立品项请选择“门店品项资料”导入。");
+                fields.add(f("steps","养护步骤",false,"到店沟通\n体验养护\n结束后的注意事项","同一单元格内用 Alt+Enter 换行（一行一步）。最多20步，每步最多300字。留空保留，填【清空】删除原步骤。"));
+                fields.add(f("detailImages","详情图",false,"/uploads/example-detail-01.jpg\n/uploads/example-detail-02.jpg","先上传素材，再填写 /uploads/ 或 /media/ 图片路径，每行一张，最多12张。留空保留，填【清空】移除原引用；不支持插入 Excel 图片。"));
+                notes.add("只更新已有品项的步骤或详情图：只填 id、新列及按需填写 storeId，其他原列留空，可保留现有封面、介绍和上下架状态。旧模板仍可导入。");}
             case "dianping-customers"->{title="大众点评客户";fields=List.of(
                 f("externalShopId","点评门店编号",true,"example-dp-shop","填写在大众点评接入配置中已映射到本店的外部门店编号，不是本系统 storeId。"),
                 f("externalCustomerId","点评客户编号",false,"example-dp-customer","可留空；有原始编号时按文本保留。"),
@@ -125,7 +134,7 @@ class ImportGuides {
                 notes.add("先完成点评门店与商品映射。导入订单不直接占用预约名额；在“预约管理 → 大众点评订单”核对并转预约后，才进入接待链路。");}
             default->throw error(404,"导入类型不存在。");
         }
-        List<String> expected=kind.equals("store-services")?StoreServiceImports.TEMPLATE_HEADERS:kind.startsWith("dianping-")?DianpingService.headers(DianpingService.kind(kind.substring(9))):FilesApi.HEADERS.get(kind);
+        List<String> expected=kind.equals("store-services")?StoreServiceImports.TEMPLATE_HEADERS:kind.equals("services")?FilesApi.serviceTemplateHeaders():kind.startsWith("dianping-")?DianpingService.headers(DianpingService.kind(kind.substring(9))):FilesApi.HEADERS.get(kind);
         if(!fields.stream().map(Field::key).toList().equals(expected))throw new IllegalStateException("Import guide headers do not match importer: "+kind);
         Map<String,String> first=new LinkedHashMap<>();for(var field:fields)first.put(field.key(),field.example());
         List<Map<String,String>> rows=new ArrayList<>();rows.add(first);
