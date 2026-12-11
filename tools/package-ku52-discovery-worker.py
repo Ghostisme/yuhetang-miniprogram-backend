@@ -35,8 +35,11 @@ def main():
     seed = json.loads(gzip.decompress(args.history.read_bytes()))
     assert seed['schema'] == 2 and seed['before'] == history['since']
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    assert commit == java['sourceCommit']
     assert not subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip()
+    # A Python installer fix may follow an already deployed, tested Java build.
+    # Pin that exact JAR and reject packaging if its Java sources have drifted.
+    subprocess.run(['git', 'merge-base', '--is-ancestor', java['sourceCommit'], commit], cwd=ROOT, check=True)
+    subprocess.run(['git', 'diff', '--quiet', java['sourceCommit'], '--', 'src', 'pom.xml', '.mvn'], cwd=ROOT, check=True)
     source = ROOT / 'deploy/ku52-sync'
     files = {n: (source / n).read_bytes().replace(b'\r\n', b'\n') for n in
              ('install-discovery.py', 'install-discovery-worker.py', 'member_discovery.py',
@@ -45,6 +48,7 @@ def main():
     manifest = dict(releaseId=args.release_id, mode='full-release-worker', since=history['since'],
                     baselineImage='yuhetang-java-api:' + java['releaseId'],
                     baselineJarSha256=java['backendJarSha256'], sourceCommit=commit,
+                    backendSourceCommit=java['sourceCommit'],
                     existingWorkerHashes={k: baseline['workerHashes'][k] for k in ('worker.py', 'session_auth.py')},
                     files={n: sha(v) for n, v in files.items()})
     files['release.json'] = (json.dumps(manifest, indent=2) + '\n').encode()

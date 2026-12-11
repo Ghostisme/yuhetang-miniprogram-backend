@@ -44,14 +44,16 @@ def configuration(config, settings, since):
 
 def preflight(manifest):
     current, env, already, browser_env = BASE.preflight(manifest)
-    config = json.loads((BASE.PRIVATE / 'config.json').read_text(encoding='utf-8-sig'))
+    import sys
+    sys.path.insert(0, str(BASE.INSTALLED))
+    from worker import api, load_config
+    # Production stores are held in storesFile; use the same resolver as the
+    # running worker instead of expecting an embedded stores mapping.
+    config = load_config(BASE.PRIVATE / 'config.json')
     settings = BASE.PRIVATE / 'member-discovery.json'
     desired = dict(since=manifest['since'], timezone='Asia/Shanghai', dailyTime='00:00', overlapDays=2)
     configuration(config, json.loads(settings.read_text()) if settings.exists() else desired, manifest['since'])
     # An authenticated read proves the full JAR has both V22 and the matching API.
-    import sys
-    sys.path.insert(0, str(BASE.INSTALLED))
-    from worker import api
     api(config, 'discovery/status', {})
     if already:
         for name in ('member_discovery.py',):
