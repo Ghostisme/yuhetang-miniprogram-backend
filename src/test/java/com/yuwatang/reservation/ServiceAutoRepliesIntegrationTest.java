@@ -78,6 +78,32 @@ class ServiceAutoRepliesIntegrationTest {
         assertTrue(callback(xml("text"," ＨＥＬＬＯ ","","","k1"),false).contains("英文精确"));assertTrue(callback(xml("text","我要预约一下","","","k2"),false).contains("预约介绍"));assertTrue(callback(xml("text","预约","","","k3"),false).contains("预约介绍"));
         assertTrue(callback(xml("text","hello world","","","k4"),false).contains("收到您的消息"));
     }
+    @Test void foreignBookingDraftsUseExistingContractAndOnlyApplyAfterExplicitSave()throws Exception{
+        var settings=config();settings.put("balance",Map.of("mode","CONTACT","content","原有余额回复"));
+        var english=rule("booking-en-pending-v1","KEYWORD","CONTAINS","booking","Online booking is not available yet. Please contact your preferred store directly. A message does not confirm, change or cancel a booking.");
+        english.put("keywords",List.of("booking","reservation","appointment","reschedule","rebook","book a","book an","book for","book with","to book","can i book","cancel my","cancel the","available time","available slot"));
+        var japanese=rule("booking-ja-pending-v1","KEYWORD","CONTAINS","予約","オンライン予約は現在ご利用いただけません。予約・日時変更・キャンセルは店舗へ直接ご連絡ください。店舗からの確認をお待ちください。");
+        japanese.put("keywords",List.of("予約","よやく","ヨヤク","キャンセル","日時変更","空き状況","空き時間","空いていますか","空いてますか"));
+        settings.put("rules",List.of(rule("cn","KEYWORD","CONTAINS","预约","原有中文预约回复"),rule("history","KEYWORD","CONTAINS","消费记录","原有消费记录回复"),english,japanese));
+        var preview=json(post(BASE+"/preview"),hq,Map.of("config",settings,"type","TEXT","text","I would like a BOOKING","eventKey",""),200);
+        assertEquals(english.get("content"),preview.get("content"));assertEquals(0,integer(json(get(BASE),hq,null,200),"revision",-1));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM wechat_service_reply_event"));
+        assertEquals("收到您的消息，我们会尽快回复。",messages.codec.parse(callback(xml("text","I would like a BOOKING","","","before-save"),false)).get("Content"));
+        int appointments=d.count("SELECT COUNT(*) FROM appointment");save(settings,0,200);
+        for(String text:List.of("I would like a BOOKING","Can I reschedule my appointment?"," ＢＯＯＫＩＮＧ ","Could I book a visit?","Cancel my reservation")){
+            assertEquals(english.get("content"),messages.codec.parse(callback(xml("text",text,"","",id()),false)).get("Content"));
+        }
+        for(String text:List.of("予約を変更したいです","キャンセルしたいです","空いていますか","ﾖﾔｸ")){
+            assertEquals(japanese.get("content"),messages.codec.parse(callback(xml("text",text,"","",id()),true)).get("Content"));
+        }
+        assertEquals("原有中文预约回复",messages.codec.parse(callback(xml("text","我想预约","","",id()),false)).get("Content"));
+        assertEquals("原有消费记录回复",messages.codec.parse(callback(xml("text","查一下消费记录","","",id()),false)).get("Content"));
+        assertEquals("原有余额回复",messages.codec.parse(callback(xml("text","BALANCE","","",id()),true)).get("Content"));
+        for(String text:List.of("Facebook","notebook","Hello"))assertEquals("收到您的消息，我们会尽快回复。",messages.codec.parse(callback(xml("text",text,"","",id()),false)).get("Content"));
+        assertEquals(appointments,d.count("SELECT COUNT(*) FROM appointment"));
+        settings.put("enabled",false);save(settings,1,200);assertEquals("success",callback(xml("text","booking","","",id()),false));
+        assertEquals("原有余额回复",messages.codec.parse(callback(xml("text","balance","","",id()),false)).get("Content"));
+    }
     @Test void masterWelcomeRuleAndFallbackSwitchesCanEachSuppressReplies()throws Exception{
         var settings=config();settings.put("enabled",false);save(settings,0,200);assertEquals("success",callback(xml("text","你好","","","off1"),false));assertEquals("success",callback(xml("event","","subscribe","","off2"),false));
         settings.put("enabled",true);settings.put("welcome",Map.of("enabled",false,"content","欢迎"));settings.put("fallback",Map.of("enabled",false,"content",""));var disabled=rule("a","KEYWORD","EXACT","你好","问好");disabled.put("enabled",false);settings.put("rules",List.of(disabled));save(settings,1,200);
