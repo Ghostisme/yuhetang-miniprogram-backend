@@ -47,12 +47,17 @@ class MemberWallets {
         result.put("accounts",accounts);result.put("asOf",now());result.put("currency","CNY");
         result.put("lookupStatus",known?"AVAILABLE":source.ku52()?"SOURCE_PENDING":member?"MIGRATION_PENDING":"MEMBERSHIP_PENDING");
         result.put("memberVerified",member);result.put("balanceKnown",known);
+        boolean balanceCurrent=known&&(!source.ku52()||("READY".equals(str(syncInfo,"state"))&&!bool(syncInfo,"stale")&&!bool(syncInfo,"priorityQueued")));
+        result.put("balanceCurrent",balanceCurrent);
         // A phone-linked profile is not proof of membership or of a zero balance.
         // During gradual migration, the sum covers only the accounts already imported.
         result.put("balanceScope",source.ku52()?"KU52_ONLY":accounts.stream().anyMatch(w->"KU52".equals(str(w,"source")))?"LOCAL_AND_SOURCE_CARDS":"MIGRATED_ACCOUNTS_ONLY");
         result.putAll(source.info());
         result.put("sourceSync",syncInfo);
-        result.put("totalFen",known?accounts.stream().mapToLong(w->number(w,"balanceFen")).sum():null);
+        // Do not publish an old aggregate as a current total when the latest
+        // KU52 balance snapshot failed or became stale. Historical card rows
+        // remain available with their source timestamps and an explicit flag.
+        result.put("totalFen",balanceCurrent?accounts.stream().mapToLong(w->number(w,"balanceFen")).sum():null);
         return result;
     }
     Map<String,Object> own(String identity){

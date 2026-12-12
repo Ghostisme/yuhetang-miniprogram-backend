@@ -136,13 +136,23 @@ def snapshot(phone, sources, stores):
         current = source['cards']
         if not isinstance(current, list) or summary.get('store_card_count') != len(current):
             raise SnapshotError('SOURCE_CARDS_INCOMPLETE')
-        if sum(money(card.get('money')) for card in current) != money(profile.get('money')):
+        profile_balance = money(profile.get('money'))
+        card_balances = [money(card.get('money')) for card in current]
+        cards_balance = sum(card_balances)
+        single_card_profile_override = len(current) == 1 and cards_balance != profile_balance
+        # KU52's member info balance is the amount shown as the member's account
+        # balance. When there is exactly one stored-value card, that aggregate
+        # unambiguously belongs to that card; use it if the card endpoint is stale.
+        # With multiple cards, there is no safe way to allocate a conflicting
+        # aggregate, so reject the snapshot and preserve the last verified data.
+        if cards_balance != profile_balance and not single_card_profile_override:
             raise SnapshotError('SOURCE_TOTAL_MISMATCH')
-        for card in current:
+        for index, card in enumerate(current):
             key = 'ku52-card:' + str(card['id'])
             item = dict(sourceKey=key, storeId=store_id(card.get('user_name'), stores),
                         memberNumber=str(source['memberId']), cardNumber=str(card['number']).strip(),
-                        label=str(card.get('name') or '储值卡')[:80], balanceFen=money(card.get('money')),
+                        label=str(card.get('name') or '储值卡')[:80],
+                        balanceFen=profile_balance if single_card_profile_override else card_balances[index],
                         discount=int(card.get('discount', 100)), validity=str(card.get('valid_str') or '')[:100])
             if not item['cardNumber'] or not 0 <= item['discount'] <= 100:
                 raise SnapshotError('SOURCE_CARD_INVALID')

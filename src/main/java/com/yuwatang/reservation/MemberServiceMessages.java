@@ -130,6 +130,10 @@ class MemberServiceMessages {
         var accounts=(List<Map<String,Object>>)lookup.get("accounts");
         if(!bool(status,"enabled"))return "会员余额目前以酷鼠为准，酷鼠查询连接尚未配置，请联系门店核实。暂未查到不代表余额为0。";
         if(accounts.isEmpty())return "READY".equals(str(status,"state"))?"酷鼠最近一次查询未发现可用储值卡。详情请联系门店核实。":"酷鼠会员数据正在查询或暂时不可用，请稍后在小程序查看；暂未查到不代表没有余额。";
+        if(Boolean.FALSE.equals(lookup.get("balanceCurrent"))){
+            if("SOURCE_TOTAL_MISMATCH".equals(str(status,"lastError")))return "酷鼠会员账户总额与储值卡明细合计不一致，系统已暂停返回金额并保留上次数据。请以酷鼠当前查询结果为准，待核对同步恢复后再查询。";
+            return "酷鼠最新余额尚未核对完成，系统暂不返回上次同步金额以免造成误差。请稍后再查，或以酷鼠当前查询结果为准。";
+        }
         var answer=new StringBuilder("裕和堂 YU Health · 会员余额（酷鼠）\n");
         for(int i=0;i<Math.min(accounts.size(),6);i++){var w=accounts.get(i);answer.append(str(w,"storeName")).append(" · ").append(str(w,"label")).append("：¥").append(MemberWallets.yuan(MemberWallets.number(w,"balanceFen"))).append("\n");}
         return answer.append(accounts.size()>6?"其余卡请在小程序查看。\n":"").append("数据来自酷鼠最近一次成功同步，不是本地独立账本。\n同步时间：").append(str(status,"lastSuccess")).append("\n最新变动请以酷鼠和门店核实结果为准。").toString();
