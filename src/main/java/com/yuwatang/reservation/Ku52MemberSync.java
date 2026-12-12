@@ -18,6 +18,19 @@ import static com.yuwatang.reservation.Data.*;
 class Ku52MemberSync {
     private static final Logger log=LoggerFactory.getLogger(Ku52MemberSync.class);
     private static final String[] LOCKS={"ku52-worker-claim","ku52-snapshot"};
+    private static final Set<String> DIAGNOSTIC_CODES=Set.of(("SOURCE_AMOUNT_INVALID SOURCE_STORE_UNMAPPED " +
+        "SOURCE_IDENTITY_MISMATCH SOURCE_CARDS_INCOMPLETE SOURCE_TOTAL_MISMATCH SOURCE_CARD_INVALID " +
+        "SOURCE_CARD_CONFLICT SOURCE_COLLECTION_LIMIT SOURCE_ORDERS_INCOMPLETE SOURCE_ORDER_STATUS_UNKNOWN " +
+        "SOURCE_PROJECT_MISSING SOURCE_ORDER_CONFLICT SOURCE_ORDER_INVALID SOURCE_ORDER_TIME_INVALID " +
+        "SOURCE_ORDER_AMOUNT_INVALID SOURCE_ORDERS_UNAVAILABLE SOURCE_PHONE_INVALID SOURCE_MEMBER_COUNT_INVALID " +
+        "SOURCE_MEMBER_ID_INVALID SOURCE_SESSION_MISSING SOURCE_SESSION_EXPIRED SOURCE_SESSION_INVALID " +
+        "SOURCE_ENDPOINT_NOT_ALLOWED SOURCE_CARD_TYPE_NOT_ALLOWED SOURCE_LOGIN_REQUIRED SOURCE_ACCESS_STOPPED " +
+        "SOURCE_REDIRECT_BLOCKED SOURCE_HTTP_ERROR SOURCE_RESPONSE_TOO_LARGE SOURCE_RESPONSE_INVALID " +
+        "SOURCE_QUERY_REJECTED SOURCE_RESPONSE_ENDPOINT_MISMATCH API_ORIGIN_INVALID API_HTTPS_REQUIRED " +
+        "SYNC_TOKEN_INVALID SERVER_LOGIN_PAUSED SOURCE_TIMEOUT SYNC_PUBLISH_FAILED UNEXPECTED_ERROR").split(" "));
+    String diagnostic(Map<String,Object> in,String key,String fallback){
+        String code=str(in,key);return DIAGNOSTIC_CODES.contains(code)?code:fallback;
+    }
     final Data d; final TransactionTemplate tx; final String token; final int interval=86400;
     final MemberDataSource source; final LocalTime dailyTime; final int retrySeconds;
     Ku52MemberSync(Data d, PlatformTransactionManager tm, MemberDataSource source,
@@ -105,12 +118,15 @@ class Ku52MemberSync {
     }
     Map<String,Object> overview(){
         long epoch=System.currentTimeMillis();
-        return Map.of("enabled",enabled()&&source.ku52(),"schedule","DAILY","dailyTime",dailyTime.toString(),"timezone",ZONE.getId(),
+        var result=new LinkedHashMap<String,Object>(Map.of("enabled",enabled()&&source.ku52(),"schedule","DAILY","dailyTime",dailyTime.toString(),"timezone",ZONE.getId(),
             "eligible",d.count("SELECT COUNT(*) FROM customer_profile WHERE phone IS NOT NULL AND phone<>''"),
             "scheduled",d.count("SELECT COUNT(*) FROM ku52_sync_job j JOIN customer_profile p ON p.id=j.customer_profile_id WHERE p.phone IS NOT NULL AND p.phone<>''"),
             "due",d.count("SELECT COUNT(*) FROM ku52_sync_job j JOIN customer_profile p ON p.id=j.customer_profile_id WHERE p.phone IS NOT NULL AND p.phone<>'' AND j.next_due<=? AND j.lease_until<=?",epoch,epoch),
             "running",d.count("SELECT COUNT(*) FROM ku52_sync_job WHERE lease_until>?",epoch),
-            "lastSuccessCount",d.count("SELECT COUNT(*) FROM ku52_sync_job WHERE last_success<>''"));
+            "lastSuccessCount",d.count("SELECT COUNT(*) FROM ku52_sync_job WHERE last_success<>''")));
+        result.put("failed",d.count("SELECT COUNT(*) FROM ku52_sync_job WHERE state='ERROR'"));
+        result.put("historyDeferred",d.count("SELECT COUNT(*) FROM ku52_sync_diagnostics WHERE history_error<>''"));
+        return result;
     }
     void touch(String customer){
         if(!enabled())return;
@@ -128,7 +144,7 @@ class Ku52MemberSync {
     Map<String,Object> status(String customer){
         if(!enabled())return Map.of("enabled",false,"state","NOT_CONFIGURED","intervalSeconds",interval);
         if(d.count("SELECT COUNT(*) FROM customer_profile WHERE id=? AND phone IS NOT NULL AND phone<>''",customer)==0)return Map.of("enabled",true,"state","PHONE_REQUIRED","intervalSeconds",interval,"stale",true);
-        var rows=d.rows("SELECT state,last_attempt,last_success,last_error,history_complete,next_due FROM ku52_sync_job WHERE customer_profile_id=?",customer);
+        var rows=d.rows("SELECT j.state,j.last_attempt,j.last_success,j.last_error,j.history_complete,j.next_due,COALESCE(h.history_last_success,'') history_last_success,COALESCE(h.history_error,'') history_error FROM ku52_sync_job j LEFT JOIN ku52_sync_diagnostics h ON h.customer_profile_id=j.customer_profile_id WHERE j.customer_profile_id=?",customer);
         var result=new LinkedHashMap<String,Object>();if(!rows.isEmpty())result.putAll(rows.get(0));else result.put("state","WAITING");
         result.put("enabled",true);result.put("intervalSeconds",interval);
         result.put("automatic",source.ku52());result.put("schedule","DAILY");result.put("dailyTime",dailyTime.toString());result.put("timezone",ZONE.getId());
@@ -137,6 +153,7 @@ class Ku52MemberSync {
             if(due.longValue()>0)result.put("nextSyncAt",Instant.ofEpochMilli(due.longValue()).atZone(ZONE).toOffsetDateTime().toString());
         }
         String last=str(result,"lastSuccess");result.put("stale",last.isBlank()||OffsetDateTime.parse(last).plusSeconds(interval*2L).isBefore(OffsetDateTime.now(ZONE)));
+        result.put("historyState",!str(result,"historyError").isBlank()?"ERROR":str(result,"historyLastSuccess").isBlank()?"WAITING":"READY");
         return result;
     }
     Map<String,Object> requestRefresh(String customer){
@@ -188,12 +205,16 @@ class Ku52MemberSync {
             if(!lease.equals(str(job,"leaseToken"))||((Number)job.get("leaseUntil")).longValue()<System.currentTimeMillis())throw error(409,"同步任务租约已失效，请重新领取。");
             if(!state.equals("READY")){
                 long due=state.equals("NO_MATCH")?nextDaily(Instant.now()).toEpochMilli():System.currentTimeMillis()+(state.equals("LOGIN_REQUIRED")?Math.max(1800,retrySeconds):retrySeconds)*1000L;
-                d.update("UPDATE ku52_sync_job SET state=?,next_due=?,lease_until=0,lease_token='',last_error=? WHERE customer_profile_id=?",state,due,state,customer);
+                d.update("UPDATE ku52_sync_job SET state=?,next_due=?,lease_until=0,lease_token='',last_error=? WHERE customer_profile_id=?",state,due,diagnostic(in,"errorCode",state),customer);
                 return Map.of("state",state,"preserved",true);
             }
             var profile=d.one("SELECT phone FROM customer_profile WHERE id=?",customer);
             if(!str(profile,"phone").equals(text(in,"phone",1,32)))throw error(409,"采集手机号与已验证客户不一致。");
             String at=observed(in);var cards=rows(in,"cards",200);var orders=rows(in,"orders",5000);
+            if(in.containsKey("ordersComplete")&&!(in.get("ordersComplete") instanceof Boolean))throw error(400,"消费记录完整标记不正确。");
+            boolean ordersComplete=!in.containsKey("ordersComplete")||bool(in,"ordersComplete");
+            String historyError=ordersComplete?"":diagnostic(in,"historyError","SOURCE_ORDER_INVALID");
+            if((!ordersComplete&&(!orders.isEmpty()||bool(in,"historyComplete")))||(ordersComplete&&!str(in,"historyError").isBlank()))throw error(400,"消费记录与分流状态不一致。");
             if(!bool(in,"cardsComplete")||integer(in,"cardCount",-1)!=cards.size())throw error(400,"卡数量未核对完整，保留上次余额。");
             long total=amount(in,"sourceTotalFen"),sum=0;var seen=new HashSet<String>();var numbers=new HashSet<String>();
             for(var card:cards){
@@ -223,6 +244,9 @@ class Ku52MemberSync {
             }
             // Missing source orders do not imply deletion. Retain previous pages and immutable local ledgers.
             d.update("UPDATE ku52_sync_job SET state='READY',next_due=?,lease_until=0,lease_token='',last_success=?,last_error='',source_total_fen=?,history_complete=? WHERE customer_profile_id=?",nextDaily(Instant.now()).toEpochMilli(),at,total,bool(in,"historyComplete"),customer);
+            // Failed history batches contain no rows; retain their previous timestamp
+            // and every previous record while independently committing verified cards.
+            d.update("INSERT INTO ku52_sync_diagnostics(customer_profile_id,history_last_success,history_error) VALUES(?,?,?) ON DUPLICATE KEY UPDATE history_last_success=CASE WHEN ?='' THEN ? ELSE history_last_success END,history_error=?",customer,ordersComplete?at:"",historyError,historyError,at,historyError);
             if(promoteMembershipLocked(customer))MemberMatching.refreshAfterImport(d,Set.of(str(profile,"phone")));
             return Map.of("state","READY","cards",cards.size(),"orders",orders.size());
         });

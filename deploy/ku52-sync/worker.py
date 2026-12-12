@@ -20,6 +20,26 @@ from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHand
 
 CN = timezone(timedelta(hours=8))
 
+# Only fixed codes cross the logging/API boundary. Exception messages may contain
+# customer details, request URLs or credentials and must never be persisted.
+ERROR_CODES = frozenset('''SOURCE_AMOUNT_INVALID SOURCE_STORE_UNMAPPED
+SOURCE_IDENTITY_MISMATCH SOURCE_CARDS_INCOMPLETE SOURCE_TOTAL_MISMATCH
+SOURCE_CARD_INVALID SOURCE_CARD_CONFLICT SOURCE_COLLECTION_LIMIT
+SOURCE_ORDERS_INCOMPLETE SOURCE_ORDER_STATUS_UNKNOWN SOURCE_PROJECT_MISSING
+SOURCE_ORDER_CONFLICT SOURCE_ORDER_INVALID SOURCE_ORDER_TIME_INVALID
+SOURCE_ORDER_AMOUNT_INVALID SOURCE_ORDERS_UNAVAILABLE SOURCE_PHONE_INVALID
+SOURCE_MEMBER_COUNT_INVALID SOURCE_MEMBER_ID_INVALID SOURCE_SESSION_MISSING
+SOURCE_SESSION_EXPIRED SOURCE_SESSION_INVALID SOURCE_ENDPOINT_NOT_ALLOWED
+SOURCE_CARD_TYPE_NOT_ALLOWED SOURCE_LOGIN_REQUIRED SOURCE_ACCESS_STOPPED
+SOURCE_REDIRECT_BLOCKED SOURCE_HTTP_ERROR SOURCE_RESPONSE_TOO_LARGE
+SOURCE_RESPONSE_INVALID SOURCE_QUERY_REJECTED SOURCE_RESPONSE_ENDPOINT_MISMATCH
+API_ORIGIN_INVALID API_HTTPS_REQUIRED SYNC_TOKEN_INVALID SERVER_LOGIN_PAUSED
+SOURCE_TIMEOUT SYNC_PUBLISH_FAILED UNEXPECTED_ERROR'''.split())
+MEMBER_ERROR_CODES = frozenset('''SOURCE_AMOUNT_INVALID SOURCE_STORE_UNMAPPED
+SOURCE_IDENTITY_MISMATCH SOURCE_CARDS_INCOMPLETE SOURCE_TOTAL_MISMATCH
+SOURCE_CARD_INVALID SOURCE_CARD_CONFLICT SOURCE_COLLECTION_LIMIT SOURCE_PHONE_INVALID
+SOURCE_MEMBER_COUNT_INVALID SOURCE_MEMBER_ID_INVALID'''.split())
+
 
 class SnapshotError(RuntimeError):
     pass
@@ -31,6 +51,20 @@ class NeedsLogin(RuntimeError):
 
 class AccessStopped(RuntimeError):
     pass
+
+
+def error_code(exc):
+    if isinstance(exc, (SnapshotError, NeedsLogin, AccessStopped)) and str(exc) in ERROR_CODES:
+        return str(exc)
+    if isinstance(exc, TimeoutError):
+        return 'SOURCE_TIMEOUT'
+    return 'UNEXPECTED_ERROR'
+
+
+def failed(exc, state='ERROR'):
+    code = error_code(exc)
+    print('COLLECT_FAILED type=' + type(exc).__name__ + ' code=' + code, flush=True)
+    return {'state': state, 'errorCode': code}
 
 
 def money(value):
@@ -50,8 +84,49 @@ def store_id(name, stores):
     return matches.pop()
 
 
+def order_snapshot(sources, stores):
+    orders = {}
+    for source in sources:
+        if source.get('ordersError'):
+            raise SnapshotError(source['ordersError'])
+        if not isinstance(source['orders'], list):
+            raise SnapshotError('SOURCE_ORDERS_INCOMPLETE')
+        for order in source['orders']:
+            if not isinstance(order, dict):
+                raise SnapshotError('SOURCE_ORDER_INVALID')
+            status = {'正常': 'RECORDED', '已撤销': 'VOIDED', '已作废': 'VOIDED', '已退款': 'REVERSED'}.get(order.get('status_str'))
+            if not status:
+                # In particular, 改单 is not proven equivalent to a normal expense
+                # or a refund. Preserve the previous history; never invent meaning.
+                raise SnapshotError('SOURCE_ORDER_STATUS_UNKNOWN')
+            key = 'ku52-order:' + str(order['order_id'])
+            stamp = datetime.fromisoformat(str(order['finish_at']))
+            stamp = stamp.replace(tzinfo=CN) if stamp.tzinfo is None else stamp.astimezone(CN)
+            if stamp > datetime.now(CN) + timedelta(minutes=5):
+                raise SnapshotError('SOURCE_ORDER_TIME_INVALID')
+            projects = '、'.join(str(row['project_name']) for row in order['consume_list'] if row.get('project_name'))
+            if not projects:
+                raise SnapshotError('SOURCE_PROJECT_MISSING')
+            reference = str(order['order_number']).strip()
+            if not reference or len(reference) > 100 or len(key) > 100:
+                raise SnapshotError('SOURCE_ORDER_INVALID')
+            try:
+                amount = money(order['total_fee'])
+            except SnapshotError:
+                raise SnapshotError('SOURCE_ORDER_AMOUNT_INVALID') from None
+            item = dict(sourceKey=key, storeId=store_id(order.get('user_name'), stores),
+                        referenceNo=reference, projectName=projects[:120],
+                        paidFen=amount, businessAt=stamp.isoformat(), status=status)
+            if key in orders and orders[key] != item:
+                raise SnapshotError('SOURCE_ORDER_CONFLICT')
+            orders[key] = item
+            if len(orders) > 5000:
+                raise SnapshotError('SOURCE_COLLECTION_LIMIT')
+    return list(orders.values())
+
+
 def snapshot(phone, sources, stores):
-    cards, orders = {}, {}
+    cards = {}
     if not sources:
         return {'state': 'NO_MATCH'}
     for source in sources:
@@ -75,31 +150,21 @@ def snapshot(phone, sources, stores):
             if previous and {k: v for k, v in previous.items() if k != 'memberNumber'} != {k: v for k, v in item.items() if k != 'memberNumber'}:
                 raise SnapshotError('SOURCE_CARD_CONFLICT')
             cards.setdefault(key, item)
-        if not isinstance(source['orders'], list):
-            raise SnapshotError('SOURCE_ORDERS_INCOMPLETE')
-        for order in source['orders']:
-            status = {'正常': 'RECORDED', '已撤销': 'VOIDED', '已作废': 'VOIDED', '已退款': 'REVERSED'}.get(order.get('status_str'))
-            if not status:
-                raise SnapshotError('SOURCE_ORDER_STATUS_UNKNOWN')
-            key = 'ku52-order:' + str(order['order_id'])
-            stamp = datetime.fromisoformat(str(order['finish_at'])).replace(tzinfo=CN).isoformat()
-            projects = '、'.join(str(row['project_name']) for row in order['consume_list'] if row.get('project_name'))
-            if not projects:
-                raise SnapshotError('SOURCE_PROJECT_MISSING')
-            item = dict(sourceKey=key, storeId=store_id(order.get('user_name'), stores),
-                        referenceNo=str(order['order_number']), projectName=projects[:120],
-                        paidFen=money(order['total_fee']), businessAt=stamp, status=status)
-            if key in orders and orders[key] != item:
-                raise SnapshotError('SOURCE_ORDER_CONFLICT')
-            orders[key] = item
-    if len(cards) > 200 or len(orders) > 5000:
+    if len(cards) > 200:
         raise SnapshotError('SOURCE_COLLECTION_LIMIT')
+    history_error = ''
+    try:
+        orders = order_snapshot(sources, stores)
+    except SnapshotError as exc:
+        orders, history_error = [], error_code(exc)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        orders, history_error = [], 'SOURCE_ORDER_INVALID'
     # The visible counter screen currently returns recent orders. Do not claim
     # complete lifetime history; older synchronized records are retained by Java.
     return dict(state='READY', phone=phone, observedAt=datetime.now(CN).isoformat(),
-                cards=list(cards.values()), orders=list(orders.values()), cardCount=len(cards),
+                cards=list(cards.values()), orders=orders, cardCount=len(cards),
                 cardsComplete=True, sourceTotalFen=sum(card['balanceFen'] for card in cards.values()),
-                historyComplete=False)
+                historyComplete=False, ordersComplete=not history_error, historyError=history_error)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -255,8 +320,19 @@ class MemberQuery:
             if not isinstance(summary, dict) or type(summary.get('store_card_count')) is not int or not 0 <= summary['store_card_count'] <= 200:
                 raise SnapshotError('SOURCE_CARDS_INCOMPLETE')
             cards = await self.request('cards', {'member_id': member, 'type': '10'}) if summary['store_card_count'] else []
-            orders = await self.request('orders', {'id': member})
-            sources.append(dict(memberId=member, profile=profile, summary=summary, cards=cards, orders=orders))
+            orders, orders_error = [], ''
+            try:
+                orders = await self.request('orders', {'id': member})
+            except (NeedsLogin, AccessStopped):
+                raise
+            except Exception as exc:
+                # An unavailable history endpoint cannot invalidate independently
+                # complete card data. Authentication/access failures still stop.
+                orders_error = error_code(exc)
+                if orders_error == 'UNEXPECTED_ERROR':
+                    orders_error = 'SOURCE_ORDERS_UNAVAILABLE'
+            sources.append(dict(memberId=member, profile=profile, summary=summary, cards=cards,
+                                orders=orders, ordersError=orders_error))
         return snapshot(phone, sources, self.config['stores'])
 
 
@@ -302,8 +378,8 @@ async def run(config, max_jobs, max_run_seconds=600):
                 if query is None:
                     query = await stack.enter_async_context(MemberQuery(config))
                 data = await asyncio.wait_for(collect(config, str(job['phone']), query), timeout=120)
-            except NeedsLogin:
-                data = {'state': 'LOGIN_REQUIRED'}
+            except NeedsLogin as exc:
+                data = failed(exc, 'LOGIN_REQUIRED')
                 if auth and auth.configured():
                     try:
                         # Dispose the invalid connection/token before a normal sign-in.
@@ -313,21 +389,20 @@ async def run(config, max_jobs, max_run_seconds=600):
                             try:
                                 query = await stack.enter_async_context(MemberQuery(config))
                                 data = await asyncio.wait_for(collect(config, str(job['phone']), query), timeout=120)
-                            except NeedsLogin:
+                            except NeedsLogin as exc:
                                 auth.reject_new_session()
+                                data = failed(exc, 'LOGIN_REQUIRED')
                             except Exception as exc:
-                                print('COLLECT_FAILED type=' + type(exc).__name__, flush=True)
-                                data = {'state': 'ERROR'}
+                                data = failed(exc)
                     except Exception as exc:
                         # Authentication errors never expose passwords, cookies or source HTML.
                         print('AUTH_FAILED type=' + type(exc).__name__, flush=True)
                         data = {'state': 'LOGIN_REQUIRED'}
-            except AccessStopped:
-                data = {'state': 'ERROR'}
+            except AccessStopped as exc:
+                data = failed(exc)
             except Exception as exc:
                 # Exception text can contain source URLs, names and browser cookies.
-                print('COLLECT_FAILED type=' + type(exc).__name__, flush=True)
-                data = {'state': 'ERROR'}
+                data = failed(exc)
             if auth and data['state'] in ('READY', 'NO_MATCH'):
                 try:
                     auth.confirm_success()
@@ -339,11 +414,14 @@ async def run(config, max_jobs, max_run_seconds=600):
             except Exception:
                 if data['state'] == 'READY':
                     with suppress(Exception):
-                        api(config, 'complete', {**{key: job[key] for key in ('customerProfileId', 'leaseToken')}, 'state': 'ERROR'})
+                        api(config, 'complete', {**{key: job[key] for key in ('customerProfileId', 'leaseToken')},
+                                                'state': 'ERROR', 'errorCode': 'SYNC_PUBLISH_FAILED'})
                 raise
             completed += 1
             print('SYNC state=' + outcome['state'] + ' cards=' + str(outcome.get('cards', 0)) + ' orders=' + str(outcome.get('orders', 0)) + ' duration_ms=' + str(round((monotonic() - started) * 1000)) + ' mode=MEMBER_QUERY', flush=True)
-            if data['state'] in ('LOGIN_REQUIRED', 'ERROR'):
+            if data.get('historyError'):
+                print('HISTORY_DEFERRED code=' + data['historyError'], flush=True)
+            if data['state'] == 'LOGIN_REQUIRED' or (data['state'] == 'ERROR' and data.get('errorCode') not in MEMBER_ERROR_CODES):
                 break
     print('BATCH_DONE jobs=' + str(completed), flush=True)
 

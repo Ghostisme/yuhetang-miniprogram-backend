@@ -2,6 +2,7 @@
 import asyncio
 from copy import deepcopy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -70,14 +71,62 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(result['cardCount'], 2)
         self.assertEqual(len(result['orders']), 1)
 
-    def test_inconsistent_snapshots_and_unknown_order_status_are_rejected(self):
+    def test_inconsistent_card_snapshots_are_rejected(self):
         a = source(); b = deepcopy(a)
         b['cards'][0]['money'] = '61.18'; b['profile']['money'] = '76.51'
         with self.assertRaisesRegex(W.SnapshotError, 'CONFLICT'):
             W.snapshot(PHONE, [a, b], STORES)
-        a['orders'][0]['status_str'] = '未识别状态'
-        with self.assertRaisesRegex(W.SnapshotError, 'STATUS_UNKNOWN'):
-            W.snapshot(PHONE, [a], STORES)
+
+    def test_changed_order_defers_whole_history_without_blocking_verified_balances(self):
+        data=source();changed=deepcopy(data['orders'][0])
+        changed.update(order_id=21,status_str='改单');data['orders'].append(changed)
+        result=W.snapshot(PHONE,[data],STORES)
+        self.assertEqual(result['state'],'READY')
+        self.assertEqual(result['sourceTotalFen'],7551)
+        self.assertEqual(result['cardCount'],2)
+        self.assertEqual(result['orders'],[])
+        self.assertFalse(result['ordersComplete'])
+        self.assertFalse(result['historyComplete'])
+        self.assertEqual(result['historyError'],'SOURCE_ORDER_STATUS_UNKNOWN')
+        # Later valid history clears the warning without changing card math.
+        data['orders'].pop()
+        result=W.snapshot(PHONE,[data],STORES)
+        self.assertTrue(result['ordersComplete']);self.assertEqual(result['historyError'],'')
+        self.assertEqual(len(result['orders']),1)
+
+    def test_invalid_history_fields_cannot_block_cards_or_be_published_as_valid(self):
+        cases=[('total_fee','-1','SOURCE_ORDER_AMOUNT_INVALID'),
+               ('finish_at','not-a-date','SOURCE_ORDER_INVALID'),
+               ('user_name','未知门店','SOURCE_STORE_UNMAPPED'),
+               ('consume_list',[],'SOURCE_PROJECT_MISSING'),
+               ('order_number','','SOURCE_ORDER_INVALID')]
+        for key,value,code in cases:
+            with self.subTest(key=key):
+                data=source();data['orders'][0][key]=value
+                result=W.snapshot(PHONE,[data],STORES)
+                self.assertEqual(result['sourceTotalFen'],7551)
+                self.assertEqual(result['historyError'],code)
+                self.assertEqual(result['orders'],[])
+
+    def test_invalid_cards_still_fail_even_when_history_would_be_deferred(self):
+        data=source();data['orders'][0]['status_str']='改单'
+        data['cards'][0]['money']='-1'
+        with self.assertRaisesRegex(W.SnapshotError,'AMOUNT_INVALID'):
+            W.snapshot(PHONE,[data],STORES)
+
+    def test_known_non_normal_statuses_remain_explicit_not_normalized_to_paid(self):
+        for raw,expected in [('已撤销','VOIDED'),('已作废','VOIDED'),('已退款','REVERSED')]:
+            with self.subTest(status=raw):
+                data=source();data['orders'][0]['status_str']=raw
+                result=W.snapshot(PHONE,[data],STORES)
+                self.assertTrue(result['ordersComplete'])
+                self.assertEqual(result['orders'][0]['status'],expected)
+
+    def test_error_diagnostics_never_echo_arbitrary_exception_messages(self):
+        for exc in (W.SnapshotError('https://private.invalid?token=secret'),RuntimeError(PHONE)):
+            with self.subTest(error=type(exc).__name__),patch('sys.stdout',new_callable=io.StringIO) as out:
+                self.assertEqual(W.failed(exc)['errorCode'],'UNEXPECTED_ERROR')
+                self.assertNotIn('secret',out.getvalue());self.assertNotIn(PHONE,out.getvalue())
 
     def test_unmatched_customer_has_no_invented_zero_balance(self):
         self.assertEqual(W.snapshot(PHONE, [], STORES), {'state': 'NO_MATCH'})
@@ -117,7 +166,7 @@ class SnapshotTests(unittest.TestCase):
              patch.object(W, 'api', side_effect=fake_api), patch.object(W, 'collect', new=AsyncMock(side_effect=W.NeedsLogin())):
             asyncio.run(W.run({}, 2))
         self.assertEqual(len(requests), 2)
-        self.assertEqual(requests[1], ('complete', {'customerProfileId': 'test-customer', 'leaseToken': 'lease', 'state': 'LOGIN_REQUIRED'}))
+        self.assertEqual(requests[1], ('complete', {'customerProfileId': 'test-customer', 'leaseToken': 'lease', 'state': 'LOGIN_REQUIRED', 'errorCode': 'UNEXPECTED_ERROR'}))
 
     def test_batch_budget_defers_remaining_jobs_without_claiming_them(self):
         requests = []
@@ -132,6 +181,36 @@ class SnapshotTests(unittest.TestCase):
 
 
 class FastMemberQueryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unavailable_orders_only_defers_history_but_access_limits_still_stop(self):
+        item=source()
+        for exception,expected in [(W.SnapshotError('SOURCE_HTTP_ERROR'),'SOURCE_HTTP_ERROR'),
+                                   (RuntimeError('private request URL'),'SOURCE_ORDERS_UNAVAILABLE'),
+                                   (TimeoutError(),'SOURCE_TIMEOUT')]:
+            query=W.MemberQuery({'stores':STORES})
+            query.request=AsyncMock(side_effect=[[{'id':'10','user_id':'1'}],item['profile'],item['summary'],item['cards'],exception])
+            result=await query.collect(PHONE)
+            self.assertEqual(result['sourceTotalFen'],7551)
+            self.assertEqual(result['historyError'],expected)
+            self.assertFalse(result['ordersComplete'])
+        for exception in (W.NeedsLogin('SOURCE_LOGIN_REQUIRED'),W.AccessStopped('SOURCE_ACCESS_STOPPED')):
+            query=W.MemberQuery({'stores':STORES})
+            query.request=AsyncMock(side_effect=[[{'id':'10','user_id':'1'}],item['profile'],item['summary'],item['cards'],exception])
+            with self.assertRaises(type(exception)):
+                await query.collect(PHONE)
+
+    async def test_member_validation_failure_does_not_starve_next_customer(self):
+        jobs=[{'customerProfileId':'a','leaseToken':'a','phone':PHONE},
+              {'customerProfileId':'b','leaseToken':'b','phone':PHONE},{}]
+        completed=[]
+        def fake_api(config,endpoint,body):
+            if endpoint=='claim':return {'job':jobs.pop(0)}
+            completed.append(body);return {'state':body['state']}
+        with patch.object(W,'MemberQuery',return_value=AsyncMock()),patch.object(W,'api',side_effect=fake_api), \
+             patch.object(W,'collect',new=AsyncMock(side_effect=[W.SnapshotError('SOURCE_TOTAL_MISMATCH'),{'state':'READY'}])):
+            await W.run({},3)
+        self.assertEqual([item['state'] for item in completed],['ERROR','READY'])
+        self.assertEqual(completed[0]['errorCode'],'SOURCE_TOTAL_MISMATCH')
+
     async def test_exact_top_member_query_endpoints_no_browser_or_unused_reads(self):
         item = source()
         query = W.MemberQuery({'stores': STORES})

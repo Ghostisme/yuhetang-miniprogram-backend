@@ -64,6 +64,43 @@ class Ku52MemberSyncIntegrationTest {
         var incomplete=snapshot(initial);incomplete.put("cardCount",3);assertThrows(Exception.class,()->sync.complete(incomplete));
         initial.put("state","ERROR");sync.complete(initial);assertEquals("ERROR",sync.status(customer).get("state"));
     }
+    @Test void deferredHistoryUpdatesAllValidatedCardsAndPreservesPriorHistoryExactly(){
+        var initial=snapshot(job());sync.complete(initial);
+        var previous=d.rows("SELECT * FROM ku52_consumption_record");
+        String historyAt=str(sync.status(customer),"historyLastSuccess");
+        due();var current=snapshot(job());
+        list(current,"cards").get(0).put("balanceFen",1995600L);
+        current.put("sourceTotalFen",2148900L);current.put("orders",List.of());
+        current.put("ordersComplete",false);current.put("historyError","SOURCE_ORDER_STATUS_UNKNOWN");
+        sync.complete(current);
+        assertEquals(2148900L,((Number)wallets.own(identity).get("totalFen")).longValue());
+        assertEquals(previous,d.rows("SELECT * FROM ku52_consumption_record"));
+        var state=sync.status(customer);
+        assertEquals("READY",state.get("state"));assertEquals("",state.get("lastError"));
+        assertEquals("ERROR",state.get("historyState"));
+        assertEquals("SOURCE_ORDER_STATUS_UNKNOWN",state.get("historyError"));
+        assertEquals(historyAt,state.get("historyLastSuccess"));
+        assertEquals(1,sync.overview().get("historyDeferred"));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM member_wallet_entry"));
+        due();sync.complete(snapshot(job()));
+        assertEquals("READY",sync.status(customer).get("historyState"));
+        assertEquals("",sync.status(customer).get("historyError"));
+        assertEquals(0,sync.overview().get("historyDeferred"));
+    }
+    @Test void deferredHistoryCannotSmuggleUnvalidatedRowsOrClaimCompleteHistory(){
+        var j=job();var current=snapshot(j);current.put("ordersComplete",false);
+        current.put("historyError","SOURCE_ORDER_STATUS_UNKNOWN");
+        assertThrows(Exception.class,()->sync.complete(current));
+        current.put("orders",List.of());current.put("historyComplete",true);
+        assertThrows(Exception.class,()->sync.complete(current));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM ku52_member_card"));
+    }
+    @Test void failureCodesAreUsefulButArbitrarySensitiveMessagesAreNotStored(){
+        var j=job();j.put("state","ERROR");j.put("errorCode","SOURCE_TOTAL_MISMATCH");sync.complete(j);
+        assertEquals("SOURCE_TOTAL_MISMATCH",sync.status(customer).get("lastError"));
+        due();j=job();j.put("state","ERROR");j.put("errorCode","https://private.invalid?token=secret");sync.complete(j);
+        assertEquals("ERROR",sync.status(customer).get("lastError"));
+    }
     @Test void phoneOrCardOwnershipMismatchCannotMergeCustomers(){
         var j=job();var wrong=snapshot(j);wrong.put("phone","13900007002");assertThrows(Exception.class,()->sync.complete(wrong));
         sync.complete(snapshot(j));String other=id();d.update("INSERT INTO customer_profile VALUES(?,?,?,?,?,?,?,?,?)",other,"13900007002","另一个客户",true,"","shanghai","","",now());
