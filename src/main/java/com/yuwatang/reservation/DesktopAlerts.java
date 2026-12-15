@@ -11,6 +11,7 @@ import static com.yuwatang.reservation.Data.*;
 @Service
 class DesktopAlerts {
     static final String PERMISSION="desktop-notifications:write";
+    static final String VOLUME_PERMISSION="desktop-notifications:volume";
     static final Set<String> EVENTS=Set.of("appointment.created","appointment.reschedule_requested","appointment.overdue","chat.new");
     static final Set<String> SOUNDS=Set.of("dingdong","soft-alarm");
     static final Map<String,String> DEFAULT_SPEECH=Map.of(
@@ -21,8 +22,30 @@ class DesktopAlerts {
     final Data d;
     DesktopAlerts(Data d){this.d=d;}
     static void requireAdmin(Admin a){
-        if(!a.hq()||!a.roleIds().contains("hq"))throw error(403,"PC 消息提醒配置仅系统超管可维护。");
+        if(!a.hq()||!a.roleIds().contains("hq"))throw error(403,"PC 消息提醒完整配置仅系统超管可维护。");
         a.require(PERMISSION);
+    }
+    static void requireVolumeAdmin(Admin a){
+        if(!a.hq())throw error(403,"PC 提示音音量仅限总部范围账号维护。");
+        a.require(VOLUME_PERMISSION);
+    }
+    Map<String,Object> volumeState(){
+        var row=d.one("SELECT revision,config_json,saved_at FROM desktop_notification_config WHERE id='default'");
+        return Map.of("revision",row.get("revision"),"volume",integer(d.object(row.get("configJson")),"volume",60),"savedAt",row.get("savedAt"));
+    }
+    @Transactional public Map<String,Object> saveVolume(Admin a,Map<String,Object> input){
+        requireVolumeAdmin(a);
+        var row=d.one("SELECT * FROM desktop_notification_config WHERE id='default' FOR UPDATE");
+        if(integer(input,"revision",-1)!=integer(row,"revision",0))throw error(409,"PC 提醒配置已被更新，请重新加载后保存。");
+        Object rawVolume=input.get("volume");
+        if(!(rawVolume instanceof Number n)||n.doubleValue()!=n.intValue()||n.intValue()<0||n.intValue()>100)throw error(400,"音量应为 0 至 100 的整数。");
+        var config=new LinkedHashMap<>(d.object(row.get("configJson")));
+        config.put("volume",n.intValue());
+        int nextRevision=integer(row,"revision",0)+1;
+        String savedAt=now();
+        d.update("UPDATE desktop_notification_config SET revision=?,config_json=?,saved_at=? WHERE id='default'",nextRevision,d.stringify(config),savedAt);
+        d.audit(a,null,"desktop-notifications.volume","default","调整 PC 提示音音量；版本="+nextRevision);
+        return volumeState();
     }
     Map<String,Object> effective(){
         var row=d.one("SELECT * FROM desktop_notification_config WHERE id='default'");
@@ -83,6 +106,8 @@ class DesktopAlertsApi {
     DesktopAlertsApi(AuthService auth,DesktopAlerts alerts){this.auth=auth;this.alerts=alerts;}
     @GetMapping @Permit(DesktopAlerts.PERMISSION) Map<String,Object> state(HttpServletRequest r){DesktopAlerts.requireAdmin(auth.admin(r));return alerts.effective();}
     @PutMapping @Permit(DesktopAlerts.PERMISSION) Map<String,Object> save(HttpServletRequest r,@RequestBody Map<String,Object> input){return alerts.save(auth.admin(r),input);}
+    @GetMapping("/volume") @Permit(DesktopAlerts.VOLUME_PERMISSION) Map<String,Object> volume(HttpServletRequest r){DesktopAlerts.requireVolumeAdmin(auth.admin(r));return alerts.volumeState();}
+    @PutMapping("/volume") @Permit(DesktopAlerts.VOLUME_PERMISSION) Map<String,Object> saveVolume(HttpServletRequest r,@RequestBody Map<String,Object> input){return alerts.saveVolume(auth.admin(r),input);}
     @GetMapping("/effective") @Permit Map<String,Object> effective(HttpServletRequest r){
         var a=auth.admin(r);
         if(!a.permissions().contains("notifications:read")&&!a.permissions().contains("chat:read"))throw error(403,"没有消息查看权限。");

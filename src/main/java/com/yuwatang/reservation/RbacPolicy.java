@@ -9,7 +9,7 @@ final class RbacPolicy {
     static final Set<String> SUPER_ADMIN_ONLY=Set.of(DesktopAlerts.PERMISSION);
     static final Set<String> HEADQUARTERS_ONLY=Set.of("content:write","content:publish","roles:write",
         "chat:route","customers:master","appointments:export","customers:export","imports:write","integrations:read","integrations:write",
-        "wechat-menu:read","wechat-menu:write","wechat-menu:publish","service-replies:read","service-replies:write","wallets:opening",DesktopAlerts.PERMISSION);
+        "wechat-menu:read","wechat-menu:write","wechat-menu:publish","service-replies:read","service-replies:write","wallets:opening",DesktopAlerts.PERMISSION,DesktopAlerts.VOLUME_PERMISSION);
     static final Map<String,List<String>> REQUIRES=Map.ofEntries(
         Map.entry("integrations:write",List.of("integrations:read")),
         Map.entry("wallets:read",List.of("customers:read")),
@@ -42,7 +42,7 @@ final class RbacPolicy {
 
     static Set<String> normalize(Data d,List<String> requested,String scope) {
         Set<String> result=new LinkedHashSet<>(requested);
-        if(result.stream().anyMatch(SUPER_ADMIN_ONLY::contains))throw error(400,"PC 消息提醒配置为系统超管保留权限，不能分配给其他角色。");
+        if(result.stream().anyMatch(SUPER_ADMIN_ONLY::contains))throw error(400,"PC 消息提醒完整配置为系统超管保留权限，不能分配给其他角色。");
         for(String code:requested) {
             if(d.count("SELECT COUNT(*) FROM permission WHERE code=?",code)!=1)throw error(400,"权限标识不存在。");
         }
