@@ -74,7 +74,72 @@ class Ku52SourceModeIntegrationTest {
     @Test void failedRefreshPreservesLastSuccessfulSourceBalance(){
         sync.complete(snapshot());d.update("UPDATE ku52_sync_job SET next_due=0 WHERE customer_profile_id=?",customer);
         var j=job();j.put("state","LOGIN_REQUIRED");sync.complete(j);var result=wallets.own(identity);
-        assertEquals(601800L,((Number)result.get("totalFen")).longValue());assertEquals("LOGIN_REQUIRED",sync.status(customer).get("state"));
+        assertNull(result.get("totalFen"));assertFalse(bool(result,"balanceCurrent"));
+        assertEquals(601800L,number(rows(result,"accounts").get(0),"balanceFen"));assertEquals("LOGIN_REQUIRED",sync.status(customer).get("state"));
+    }
+    static long number(Map<String,Object> row,String key){return ((Number)row.get(key)).longValue();}
+    @Test void headquartersCardResolvesUnmappedCustomerWithoutCreatingABranchOrChangingWallet()throws Exception{
+        d.update("UPDATE customer_profile SET member_verified=FALSE,original_store_id=NULL WHERE id=?",customer);
+        d.update("DELETE FROM store_customer WHERE customer_profile_id=?",customer);
+        var failed=snapshot();failed.put("state","ERROR");failed.put("errorCode","SOURCE_STORE_UNMAPPED");sync.complete(failed);
+        var directory="/api/admin/customers";var path=directory+"/"+customer;
+        var pending=json(get(directory).param("search","139 0000 7001"),hq,null,200);
+        var pendingRow=rows(pending,"items").get(0);assertFalse(bool(pendingRow,"memberVerified"));assertTrue(bool(pendingRow,"memberSourcePending"));
+        assertEquals(0,number(json(get(directory).param("search","13900007001").param("member","MEMBER"),hq,null,200),"total"));
+        var matching=json(post(path+"/member-matching/preview"),hq,Map.of("phone","139 0000 7001"),200);
+        assertTrue(bool(rows(matching,"candidates").get(0),"alreadyLinked"));
+        json(get(path+"/wallets"),other,null,404);
+        assertTrue(rows(json(get(path+"/wallets"),manager,null,200),"accounts").isEmpty());
+
+        d.update("UPDATE ku52_sync_job SET next_due=-1 WHERE customer_profile_id=?",customer);
+        var in=snapshot();var card=new LinkedHashMap<>(rows(in,"cards").get(0));var receipt=new LinkedHashMap<>(rows(in,"orders").get(0));
+        String hqScope=Ku52MemberSync.HQ_SCOPE;
+        card.putAll(Map.of("sourceKey","headquarters-card","storeId",hqScope,"balanceFen",134801));
+        receipt.putAll(Map.of("sourceKey","headquarters-order","storeId",hqScope,"referenceNo","HQ-order-fixture"));
+        in.put("cards",List.of(card,rows(in,"cards").get(0)));in.put("orders",List.of(receipt,rows(in,"orders").get(0)));
+        in.put("cardCount",2);in.put("sourceTotalFen",736601);
+        json(post("/api/internal/ku52-sync/complete").header("X-YHT-Sync-Key","fixture-key-more-than-thirty-two-characters"),null,in,200);
+
+        var owner=json(get("/api/me/wallets"),token,null,200);
+        assertEquals(736601,number(owner,"totalFen"));assertTrue(bool(owner,"memberVerified"));
+        assertTrue(bool(json(get("/api/me/profile"),token,null,200),"memberVerified"));
+        var member=rows(json(get(directory).param("search","+86 139-0000-7001").param("member","MEMBER"),hq,null,200),"items").get(0);
+        assertEquals(customer,member.get("id"));assertFalse(bool(member,"memberSourcePending"));
+        assertNull(d.one("SELECT original_store_id FROM customer_profile WHERE id=?",customer).get("originalStoreId"));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM store WHERE id=? OR name=?",hqScope,Ku52MemberSync.HQ_NAME));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM store_customer WHERE customer_profile_id=?",customer));
+        assertEquals(990000,number(d.one("SELECT balance_fen FROM member_wallet WHERE id=?",localWallet),"balanceFen"));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM member_wallet_entry"));
+
+        var allCards=rows(json(get(path+"/wallets"),hq,null,200),"accounts");
+        var hqCard=allCards.stream().filter(r->hqScope.equals(str(r,"storeId"))).findFirst().orElseThrow();
+        assertEquals(Ku52MemberSync.HQ_NAME,hqCard.get("storeName"));
+        assertEquals(134801,number(hqCard,"balanceFen"));
+        assertEquals(allCards.stream().filter(r->hqScope.equals(str(r,"storeId"))).toList(),rows(json(get(path+"/wallets").param("storeId",hqScope),hq,null,200),"accounts"));
+        String entryPath="/api/admin/wallets/"+hqCard.get("id")+"/entries";
+        json(get(entryPath),hq,null,200);json(get(entryPath),manager,null,404);
+        var staff=json(get(path+"/wallets").param("storeId",hqScope),manager,null,200);
+        assertEquals(List.of("yuyao"),rows(staff,"accounts").stream().map(r->str(r,"storeId")).toList());
+        assertEquals(601800,number(staff,"totalFen"));
+        var history=json(get("/api/me/consumption-records").param("storeId",hqScope),token,null,200);
+        var entry=rows(history,"items").get(0);assertEquals(Ku52MemberSync.HQ_NAME,entry.get("storeName"));
+        assertTrue(rows(history,"stores").stream().anyMatch(r->hqScope.equals(str(r,"id"))));
+        json(get("/api/me/consumption-records/"+entry.get("id")),token,null,200);
+        assertEquals(1,number(json(get(path+"/consumption-records").param("storeId",hqScope),hq,null,200),"total"));
+        var staffHistory=json(get(path+"/consumption-records").param("storeId",hqScope),manager,null,200);
+        assertEquals(List.of("yuyao"),rows(staffHistory,"items").stream().map(r->str(r,"storeId")).toList());
+        assertFalse(rows(staffHistory,"stores").stream().anyMatch(r->hqScope.equals(str(r,"id"))));
+    }
+    @Test void headquartersReferenceAlreadyOwnedByAnotherCustomerIsNotMoved(){
+        String otherCustomer=id();
+        d.update("INSERT INTO customer_profile VALUES(?,?,?,?,?,?,?,?,?)",otherCustomer,null,"其他档案",true,"",null,"",null,now());
+        d.update("INSERT INTO ku52_member_card VALUES(?,?,?,?,?,?,?,?,?,?,?)","ku52-other",otherCustomer,"hq-original",null,"hq-member",
+            "card-fixture","原卡",100,100,"",now());
+        var in=snapshot();var card=new LinkedHashMap<>(rows(in,"cards").get(0));card.put("storeId",Ku52MemberSync.HQ_SCOPE);in.put("cards",List.of(card));
+        var conflict=assertThrows(org.springframework.web.server.ResponseStatusException.class,()->sync.complete(in));
+        assertEquals(409,conflict.getStatusCode().value());
+        assertEquals(otherCustomer,d.one("SELECT customer_profile_id FROM ku52_member_card WHERE id='ku52-other'").get("customerProfileId"));
+        assertEquals(0,d.count("SELECT COUNT(*) FROM ku52_member_card WHERE customer_profile_id=?",customer));
     }
     @Test void staffCanQueueAnImportedCustomerWhoHasNeverLoggedIntoWechat()throws Exception{
         d.update("DELETE FROM customer_account");json(get("/api/admin/customers/"+customer+"/wallets"),manager,null,200);

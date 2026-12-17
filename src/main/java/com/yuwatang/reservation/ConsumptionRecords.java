@@ -10,6 +10,15 @@ import static com.yuwatang.reservation.Data.*;
 class ConsumptionRecords {
     final Data d; final MemberWallets wallets;
     ConsumptionRecords(Data d,MemberWallets wallets){this.d=d;this.wallets=wallets;}
+    private static final String SOURCE_SCOPE="COALESCE(k.store_id,'"+Ku52MemberSync.HQ_SCOPE+"')";
+    private static final String SOURCE_NAME="COALESCE(s.name,'"+Ku52MemberSync.HQ_NAME+"')";
+    private static final String SOURCE_FROM=" FROM ku52_consumption_record k LEFT JOIN store s ON s.id=k.store_id";
+    static final String SOURCE_RECORDS="""
+        SELECT k.id,k.customer_profile_id,%s store_id,%s store_name,'KU52' source,
+          k.project_name,k.paid_fen,k.business_at,k.reference_no,'' public_note,'' account_label,
+          NULL balance_after_fen,k.status,1 version
+        """.formatted(SOURCE_SCOPE,SOURCE_NAME)+SOURCE_FROM;
+    private static final String SOURCE_STORES="SELECT DISTINCT "+SOURCE_SCOPE+" id,"+SOURCE_NAME+" name"+SOURCE_FROM+" WHERE k.customer_profile_id=?";
     static final String RECORDS="""
         SELECT e.id,w.customer_profile_id,w.store_id,s.name store_name,'WALLET' source,
           COALESCE(c.project_name,'') project_name,-e.delta_fen paid_fen,e.business_at,
@@ -26,20 +35,12 @@ class ConsumptionRecords {
           NULL balance_after_fen,h.status,h.version
         FROM customer_consumption_history h JOIN store s ON s.id=h.store_id
         UNION ALL
-        SELECT k.id,k.customer_profile_id,k.store_id,s.name store_name,'KU52' source,
-          k.project_name,k.paid_fen,k.business_at,k.reference_no,'' public_note,'' account_label,
-          NULL balance_after_fen,k.status,1 version
-        FROM ku52_consumption_record k JOIN store s ON s.id=k.store_id
+        """+SOURCE_RECORDS+"""
+
         WHERE NOT EXISTS(SELECT 1 FROM customer_consumption_history h WHERE h.customer_profile_id=k.customer_profile_id AND h.store_id=k.store_id AND h.reference_no=k.reference_no)
           AND NOT EXISTS(SELECT 1 FROM member_wallet_entry e JOIN member_wallet w ON w.id=e.wallet_id WHERE w.customer_profile_id=k.customer_profile_id AND w.store_id=k.store_id AND e.kind='CONSUME' AND e.reference_no=k.reference_no)
         """;
     static final String PUBLIC_FIELDS="id,store_id,store_name,source,project_name,paid_fen,business_at,reference_no,public_note,account_label,balance_after_fen,status,version";
-    static final String SOURCE_RECORDS="""
-        SELECT k.id,k.customer_profile_id,k.store_id,s.name store_name,'KU52' source,
-          k.project_name,k.paid_fen,k.business_at,k.reference_no,'' public_note,'' account_label,
-          NULL balance_after_fen,k.status,1 version
-        FROM ku52_consumption_record k JOIN store s ON s.id=k.store_id
-        """;
     String records(){return wallets.source.ku52()?SOURCE_RECORDS:RECORDS;}
     String ownProfile(String identity){return str(wallets.verified(identity),"customerProfileId");}
     String adminStore(Admin actor,String customer,String store){
@@ -61,8 +62,8 @@ class ConsumptionRecords {
         int total=d.count("SELECT COUNT(*) FROM ("+records()+") c"+filter,args.toArray());
         args.add((page-1)*20);
         var rows=d.rows("SELECT "+PUBLIC_FIELDS+" FROM ("+records()+") c"+filter+" ORDER BY c.business_at DESC,c.id DESC LIMIT 20 OFFSET ?",args.toArray());
-        var stores=d.rows("SELECT DISTINCT s.id,s.name FROM store s WHERE EXISTS(SELECT 1 FROM member_wallet w WHERE w.store_id=s.id AND w.customer_profile_id=?) OR EXISTS(SELECT 1 FROM customer_consumption_history h WHERE h.store_id=s.id AND h.customer_profile_id=?) OR EXISTS(SELECT 1 FROM ku52_consumption_record k WHERE k.store_id=s.id AND k.customer_profile_id=?) ORDER BY s.name",customer,customer,customer);
-        if(wallets.source.ku52())stores=d.rows("SELECT DISTINCT s.id,s.name FROM store s JOIN ku52_consumption_record k ON k.store_id=s.id WHERE k.customer_profile_id=? ORDER BY s.name",customer);
+        var stores=wallets.source.ku52()?d.rows(SOURCE_STORES+" ORDER BY name",customer)
+            :d.rows("SELECT s.id,s.name FROM store s WHERE EXISTS(SELECT 1 FROM member_wallet w WHERE w.store_id=s.id AND w.customer_profile_id=?) OR EXISTS(SELECT 1 FROM customer_consumption_history h WHERE h.store_id=s.id AND h.customer_profile_id=?) UNION "+SOURCE_STORES+" ORDER BY name",customer,customer,customer);
         if(restrictStores)stores.removeIf(row->!store.equals(str(row,"id")));
         var sync=wallets.sync.status(customer);
         var result=new LinkedHashMap<String,Object>(Map.of("items",rows,"total",total,"page",page,"pageSize",20,"stores",stores,"asOf",now(),"historyComplete",bool(sync,"historyComplete"),"scope",wallets.source.ku52()?"KU52_ONLY":"RECORDED_ONLY"));result.put("sourceSync",sync);result.putAll(wallets.source.info());return result;
@@ -76,6 +77,7 @@ class ConsumptionRecords {
         wallets.source.requireLocal();
         CustomerProfiles.checkFields(in,Set.of("storeId","projectName","amount","businessAt","referenceNo","publicNote","requestKey"));
         String store=text(in,"storeId",1,64),project=text(in,"projectName",1,120),reference=text(in,"referenceNo",1,100),note=text(in,"publicNote",0,300),key=text(in,"requestKey",16,80);
+        if(Ku52MemberSync.HQ_SCOPE.equals(store))throw error(400,"酷鼠总部是只读来源，不能补录本地消费。");
         actor.store(store);adminStore(actor,customer,store);
         long amount=MemberWallets.fen(in,false);OffsetDateTime business;
         try{business=OffsetDateTime.parse(text(in,"businessAt",1,40)).atZoneSameInstant(ZONE).toOffsetDateTime();}catch(Exception e){throw error(400,"请填写含时区的消费时间。");}

@@ -157,6 +157,24 @@ class CustomerProfileIntegrationTest {
         request(put("/api/me/profile"),token,Map.of("name","李女士","consent",true),200);
         assertEquals("李女士",d.one("SELECT name FROM customer_profile WHERE id=?",pid).get("name"));
     }
+    @Test void samePhoneWithCountryCodeOrSeparatorsReturnsTheSameScopedProfile()throws Exception{
+        bind("formatted-phone","13900003002","档案搜索");
+        var pid=d.one("SELECT customer_profile_id FROM customer_account WHERE identity_id=?",identity).get("customerProfileId");
+        for(String term:List.of("13900003002","139 0000 3002","+86 139-0000-3002","１３９　００００　３００２")){
+            var result=request(get("/api/admin/customers").param("search",term),hq,null,200);
+            assertEquals(1,integer(result,"total",0));assertEquals(pid,items(result).get(0).get("id"));
+            assertEquals("139****3002",items(result).get(0).get("phone"));
+            assertEquals(0,integer(request(get("/api/admin/customers").param("search",term),manager,null,200),"total",-1));
+        }
+        d.update("UPDATE app_setting SET setting_value='true' WHERE setting_key='sharedLookupEnabled'");
+        try{
+            var exact=request(post("/api/admin/customers/shared-lookup"),hq,Map.of("phone","+86 139-0000-3002"),200);
+            assertTrue(bool(exact,"found"));assertEquals("档案搜索",d.object(exact.get("profile")).get("name"));
+            assertFalse(d.object(exact.get("profile")).containsKey("phone"));
+            request(post("/api/admin/customers/shared-lookup"),hq,Map.of("phone","13900003002!"),400);
+            request(post("/api/admin/customers/shared-lookup"),hq,Map.of("phone","139 0000"),400);
+        }finally{d.update("UPDATE app_setting SET setting_value='false' WHERE setting_key='sharedLookupEnabled'");}
+    }
     @Test void rejectsForgedMembershipPhoneAndSourceAndRequiresExplicitConsent()throws Exception{
         request(get("/api/me/profile"),null,null,401);
         for(var body:List.of(Map.of("name","张先生","phone","13900003009","consent",true),Map.of("name","张先生","memberVerified",true,"consent",true),Map.of("name","张先生","source","DIANPING","consent",true)))request(put("/api/me/profile"),token,body,400);

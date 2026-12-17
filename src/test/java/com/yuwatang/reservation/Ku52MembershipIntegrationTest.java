@@ -160,7 +160,9 @@ class Ku52MembershipIntegrationTest {
         sync.complete(snapshot(601800));
         for(String state:List.of("LOGIN_REQUIRED","NO_MATCH","ERROR")){
             var in=job(customer);in.put("state",state);sync.complete(in);assertTrue(member(customer));
-            assertTrue(bool(profiles.get(identity),"memberVerified"));assertEquals(601800L,((Number)wallets.own(identity).get("totalFen")).longValue());
+            assertTrue(bool(profiles.get(identity),"memberVerified"));var result=wallets.own(identity);
+            assertNull(result.get("totalFen"));assertFalse(bool(result,"balanceCurrent"));
+            assertEquals(601800L,((Number)d.object(((List<?>)result.get("accounts")).get(0)).get("balanceFen")).longValue());
         }
     }
     @Test void laterEmptyCardSnapshotDoesNotRevokeConfirmedMembership(){

@@ -24,17 +24,25 @@ final class CustomerDirectory {
                CASE WHEN a.phone_verified_at IS NOT NULL AND a.phone_verified_at<>'' THEN TRUE ELSE FALSE END
         FROM customer_account a WHERE a.customer_profile_id IS NULL
         """;
-    Map<String,Object> list(String store,Map<String,String> filters){
+    Map<String,Object> list(String store,Map<String,String> filters){return list(store,filters,false);}
+    Map<String,Object> list(String store,Map<String,String> filters,boolean showSourceStatus){
         StringBuilder where=new StringBuilder(" WHERE 1=1");List<Object> args=new ArrayList<>();
         if(!store.isBlank()){where.append(" AND c.store_id=?");args.add(store);}
         String search=filters.getOrDefault("search","").trim();
         if(search.length()>80)throw error(400,"搜索内容过长。");
         if(!search.isBlank()){
-            where.append(" AND (c.name LIKE ? OR c.registered_name LIKE ? OR c.phone LIKE ? OR c.id=? OR c.external_id=? OR EXISTS(SELECT 1 FROM member_wallet mw WHERE mw.customer_profile_id=c.id AND mw.external_account=?"+(store.isBlank()?"":" AND mw.store_id=?")+") OR EXISTS(SELECT 1 FROM ku52_member_card kc WHERE kc.customer_profile_id=c.id AND (kc.card_number=? OR kc.member_number=?)"+(store.isBlank()?"":" AND kc.store_id=?")+") OR EXISTS(SELECT 1 FROM customer_match_phone mp WHERE mp.customer_profile_id=c.id AND mp.normalized_phone=?) OR EXISTS(SELECT 1 FROM customer_import_key ik WHERE ik.customer_profile_id=c.id AND ik.external_id=?))");
+            var phone=MemberPhone.parse(search);
+            where.append(" AND (c.name LIKE ? OR c.registered_name LIKE ? OR c.phone LIKE ? OR c.id=? OR c.external_id=? OR EXISTS(SELECT 1 FROM member_wallet mw WHERE mw.customer_profile_id=c.id AND mw.external_account=?"+(store.isBlank()?"":" AND mw.store_id=?")+") OR EXISTS(SELECT 1 FROM ku52_member_card kc WHERE kc.customer_profile_id=c.id AND (kc.card_number=? OR kc.member_number=?)"+(store.isBlank()?"":" AND kc.store_id=?")+") OR EXISTS(SELECT 1 FROM customer_match_phone mp WHERE mp.customer_profile_id=c.id AND mp.normalized_phone=?) OR EXISTS(SELECT 1 FROM customer_import_key ik WHERE ik.customer_profile_id=c.id AND ik.external_id=?)");
             for(int i=0;i<3;i++)args.add("%"+search.replace("%","").replace("_","").replace("\\","")+"%");
             args.add(search);args.add(search);args.add(search);if(!store.isBlank())args.add(store);
             args.add(search);args.add(search);if(!store.isBlank())args.add(store);
-            args.add(search);args.add(search);
+            args.add(phone.valid()?phone.normalized():search);args.add(search);
+            if(phone.valid()){
+                var variants=MemberPhone.variants(phone.normalized());
+                where.append(" OR c.phone IN ("+String.join(",",Collections.nCopies(variants.size(),"?"))+")");
+                args.addAll(variants);
+            }
+            where.append(")");
         }
         String member=filters.getOrDefault("member","");
         String contact=filters.getOrDefault("phoneStatus","");
@@ -59,6 +67,9 @@ final class CustomerDirectory {
         Map<String,LinkedHashSet<String>> sources=new HashMap<>();
         if(!ids.isEmpty())for(var row:d.rows("SELECT customer_profile_id,source FROM customer_source WHERE customer_profile_id IN ("+String.join(",",Collections.nCopies(ids.size(),"?"))+") ORDER BY first_seen_at,source",ids.toArray()))
             sources.computeIfAbsent(str(row,"customerProfileId"),key->new LinkedHashSet<>()).add(str(row,"source"));
+        var unmappedSource=new HashSet<String>();
+        if(showSourceStatus&&!ids.isEmpty())for(var row:d.rows("SELECT customer_profile_id FROM ku52_sync_job WHERE last_error='SOURCE_STORE_UNMAPPED' AND customer_profile_id IN ("+String.join(",",Collections.nCopies(ids.size(),"?"))+")",ids.toArray()))
+            unmappedSource.add(str(row,"customerProfileId"));
         Map<String,String> storeNames=new HashMap<>();for(var storeRow:d.rows("SELECT id,name FROM store"))storeNames.put(str(storeRow,"id"),str(storeRow,"name"));
         for(var row:rows){
             var channels=new LinkedHashSet<>(sources.getOrDefault(str(row,"id"),new LinkedHashSet<>()));
@@ -72,6 +83,7 @@ final class CustomerDirectory {
             row.put("phoneVerified",!str(row,"phoneVerifiedAt").isBlank());
             row.put("memberLinkStatus",bool(row,"registrationOnly")?(!str(row,"phoneVerifiedAt").isBlank()?"REVIEW_REQUIRED":"PHONE_REQUIRED"):"PROFILE");
             row.put("memberStatus",bool(row,"memberVerified")?"MEMBER":"NON_MEMBER");
+            if(!bool(row,"memberVerified")&&unmappedSource.contains(str(row,"id")))row.put("memberSourcePending",true);
             row.put("memberStoreName",bool(row,"memberVerified")?storeNames.getOrDefault(str(row,"originalStoreId"),""):"");
         }
         return Map.of("items",rows,"total",total,"page",page,"pageSize",30);

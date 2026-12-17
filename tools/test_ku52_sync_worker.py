@@ -48,12 +48,48 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(W.money('0.29'), 29)
 
     def test_partial_card_response_never_publishes_smaller_balance(self):
-        data = source(); data['cards'].pop()
+        data = source(); data['cards'].append(dict(data['cards'][0], id=13, number='CARD-C'))
+        data['summary']['store_card_count'] = 3
+        data['profile']['money'] = '135.69'
+        data['cards'].pop()
         with self.assertRaisesRegex(W.SnapshotError, 'INCOMPLETE'):
             W.snapshot(PHONE, [data], STORES)
-        data['summary']['store_card_count'] = 1
+        data['summary']['store_card_count'] = 2
         with self.assertRaisesRegex(W.SnapshotError, 'TOTAL_MISMATCH'):
             W.snapshot(PHONE, [data], STORES)
+
+    def test_single_card_still_uses_verified_profile_total_when_card_balance_is_stale(self):
+        data = source(); data['cards'].pop(); data['summary']['store_card_count'] = 1
+        result = W.snapshot(PHONE, [data], STORES)
+        self.assertEqual(result['cards'][0]['balanceFen'], 7551)
+        self.assertEqual(result['sourceTotalFen'], 7551)
+
+    def test_headquarters_card_with_or_without_source_label_keeps_full_branch_balances(self):
+        for mapping in (STORES, {**STORES, '1647': {'source_name': '裕和堂总部', 'storeId': ''}}):
+            for location in ({'user_id': 1647}, {'user_name': '裕和堂总部'}, {'user_id': '1647', 'user_name': '裕和堂总部'}):
+                with self.subTest(mapping_keys=list(mapping), location=location):
+                    data = source()
+                    data['profile'].update(user_id=1647, money='200.01')
+                    data['summary']['store_card_count'] = 3
+                    data['cards'].append({'id': 13, 'number': 'CARD-HQ', 'money': '124.50', **location})
+                    del data['cards'][0]['user_name']; data['cards'][0]['user_id'] = 1
+                    data['orders'][0]['user_name'] = '裕和堂总部'
+                    result = W.snapshot(PHONE, [data], mapping)
+                    self.assertEqual(result['state'], 'READY')
+                    self.assertEqual(result['sourceTotalFen'], 20001)
+                    self.assertEqual([r['storeId'] for r in result['cards']], ['a', 'b', 'ku52:hq'])
+                    self.assertEqual(result['orders'][0]['storeId'], 'ku52:hq')
+
+    def test_missing_unknown_or_contradictory_card_scope_never_falls_back_to_profile_headquarters(self):
+        for location in ({}, {'user_id': 9999}, {'user_name': '另一个总部'},
+                         {'user_id': 1, 'user_name': '裕和堂总部'},
+                         {'user_id': 1647, 'user_name': '测试甲店'},
+                         {'user_id': 9999, 'user_name': '裕和堂总部'}):
+            with self.subTest(location=location):
+                data = source(); data['profile']['user_id'] = 1647
+                del data['cards'][0]['user_name']; data['cards'][0].update(location)
+                with self.assertRaisesRegex(W.SnapshotError, 'SOURCE_STORE_UNMAPPED'):
+                    W.snapshot(PHONE, [data], STORES)
 
     def test_phone_identity_and_store_mapping_must_match_exactly(self):
         data = source(); data['profile']['mobile'] = '139****6101'
@@ -113,6 +149,17 @@ class SnapshotTests(unittest.TestCase):
         data['cards'][0]['money']='-1'
         with self.assertRaisesRegex(W.SnapshotError,'AMOUNT_INVALID'):
             W.snapshot(PHONE,[data],STORES)
+
+    def test_duplicate_headquarters_receipts_only_defer_history(self):
+        data = source()
+        data['orders'][0]['user_name'] = '裕和堂总部'
+        data['orders'].append(dict(data['orders'][0], order_id=21))
+        result = W.snapshot(PHONE, [data], STORES)
+        self.assertEqual(result['state'], 'READY')
+        self.assertEqual(result['sourceTotalFen'], 7551)
+        self.assertEqual(result['historyError'], 'SOURCE_ORDER_CONFLICT')
+        self.assertFalse(result['ordersComplete'])
+        self.assertEqual(result['orders'], [])
 
     def test_known_non_normal_statuses_remain_explicit_not_normalized_to_paid(self):
         for raw,expected in [('已撤销','VOIDED'),('已作废','VOIDED'),('已退款','REVERSED')]:

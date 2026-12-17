@@ -19,6 +19,9 @@ from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
 
 CN = timezone(timedelta(hours=8))
+HQ_SOURCE_ID = '1647'
+HQ_SOURCE_NAME = '裕和堂总部'
+HQ_SCOPE = 'ku52:hq'
 
 # Only fixed codes cross the logging/API boundary. Exception messages may contain
 # customer details, request URLs or credentials and must never be persisted.
@@ -77,15 +80,28 @@ def money(value):
         raise SnapshotError('SOURCE_AMOUNT_INVALID') from None
 
 
-def store_id(name, stores):
-    matches = {str(v['storeId']) for v in stores.values() if v.get('source_name') == name and v.get('storeId')}
+def store_id(name, stores, source_id=None):
+    # Headquarters issues real KU52 cards but is not a reservation store.
+    # Use the card/order's own origin, never the member profile's home organization.
+    label = '' if name is None else name
+    source_id = '' if source_id is None else str(source_id)
+    if not source_id and not label:
+        raise SnapshotError('SOURCE_STORE_UNMAPPED')
+    if source_id == HQ_SOURCE_ID or label == HQ_SOURCE_NAME:
+        if source_id not in ('', HQ_SOURCE_ID) or label not in ('', HQ_SOURCE_NAME):
+            raise SnapshotError('SOURCE_STORE_UNMAPPED')
+        return HQ_SCOPE
+    matches = {str(v['storeId']) for key, v in stores.items()
+               if key != HQ_SOURCE_ID and v.get('storeId') not in (None, '', HQ_SCOPE)
+               and (not source_id or key == source_id)
+               and (label == v.get('source_name') or (source_id and label == ''))}
     if len(matches) != 1:
         raise SnapshotError('SOURCE_STORE_UNMAPPED')
     return matches.pop()
 
 
 def order_snapshot(sources, stores):
-    orders = {}
+    orders, references = {}, {}
     for source in sources:
         if source.get('ordersError'):
             raise SnapshotError(source['ordersError'])
@@ -114,12 +130,14 @@ def order_snapshot(sources, stores):
                 amount = money(order['total_fee'])
             except SnapshotError:
                 raise SnapshotError('SOURCE_ORDER_AMOUNT_INVALID') from None
-            item = dict(sourceKey=key, storeId=store_id(order.get('user_name'), stores),
+            item = dict(sourceKey=key, storeId=store_id(order.get('user_name'), stores, order.get('user_id')),
                         referenceNo=reference, projectName=projects[:120],
                         paidFen=amount, businessAt=stamp.isoformat(), status=status)
-            if key in orders and orders[key] != item:
+            scope_reference = item['storeId'], reference
+            if (key in orders and orders[key] != item) or references.get(scope_reference, key) != key:
                 raise SnapshotError('SOURCE_ORDER_CONFLICT')
             orders[key] = item
+            references[scope_reference] = key
             if len(orders) > 5000:
                 raise SnapshotError('SOURCE_COLLECTION_LIMIT')
     return list(orders.values())
@@ -149,7 +167,7 @@ def snapshot(phone, sources, stores):
             raise SnapshotError('SOURCE_TOTAL_MISMATCH')
         for index, card in enumerate(current):
             key = 'ku52-card:' + str(card['id'])
-            item = dict(sourceKey=key, storeId=store_id(card.get('user_name'), stores),
+            item = dict(sourceKey=key, storeId=store_id(card.get('user_name'), stores, card.get('user_id')),
                         memberNumber=str(source['memberId']), cardNumber=str(card['number']).strip(),
                         label=str(card.get('name') or '储值卡')[:80],
                         balanceFen=profile_balance if single_card_profile_override else card_balances[index],

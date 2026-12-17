@@ -8,8 +8,8 @@ import static com.yuwatang.reservation.Data.*;
 
 @Service
 class AdminService {
-    final Data d;final AuthService auth;final CatalogService catalog;final BookingService bookings;
-    AdminService(Data d,AuthService auth,CatalogService catalog,BookingService bookings){this.d=d;this.auth=auth;this.catalog=catalog;this.bookings=bookings;}
+    final Data d;final AuthService auth;final CatalogService catalog;final BookingService bookings;final MemberDataSource memberSource;
+    AdminService(Data d,AuthService auth,CatalogService catalog,BookingService bookings,MemberDataSource memberSource){this.d=d;this.auth=auth;this.catalog=catalog;this.bookings=bookings;this.memberSource=memberSource;}
     String scope(Admin a,String requested){if(a.hq()){if(requested!=null&&!requested.isBlank())catalog.store(requested);return requested==null?"":requested;}if(requested!=null&&!requested.isBlank())a.store(requested);return a.storeId();}
     List<Map<String,Object>> therapists(Admin a,String requested){String store=scope(a,requested);return store.isEmpty()?catalog.allTherapists():catalog.therapists(store,false);}
     record Query(String where,List<Object> args){}
@@ -152,8 +152,15 @@ class AdminService {
     }
     static void safeImages(Object obj){if(obj instanceof Map<?,?> map)for(var e:map.entrySet()){if(Set.of("image","url").contains(e.getKey())&&e.getValue() instanceof String value){if(!value.isBlank()&&(!(value.startsWith("/media/")||value.startsWith("/uploads/"))||value.contains("..")||value.contains("\\")))throw error(400,"图片须从授权素材库选择。");}else safeImages(e.getValue());}else if(obj instanceof Collection<?> list)for(var v:list)safeImages(v);}
     Map<String,Object> customers(Admin a,String requested,int page){return customers(a,Map.of("storeId",requested,"page",String.valueOf(page)));}
-    Map<String,Object> customers(Admin a,Map<String,String> filters){return new CustomerDirectory(d).list(scope(a,filters.get("storeId")),filters);}
+    Map<String,Object> customers(Admin a,Map<String,String> filters){return new CustomerDirectory(d).list(scope(a,filters.get("storeId")),filters,memberSource.ku52()&&a.hq()&&a.permissions().contains("wallets:read"));}
     @Transactional public void saveCustomer(Admin a,String id,Map<String,Object> in){new CustomerDirectory(d).save(a,id,in);}
     @Transactional public Map<String,Object> createCustomer(Admin a,Map<String,Object> in){return new CustomerRecords(d).create(a,in);}
-    Map<String,Object> lookup(Admin a,String phone){a.require("customers:shared");if(!"true".equals(str(d.one("SELECT setting_value FROM app_setting WHERE setting_key='sharedLookupEnabled'"),"settingValue")))throw error(403,"总部尚未开启品牌基础档案共享。");if(!phone.matches("1[3-9]\\d{9}"))throw error(400,"只支持完整手机号精确检索，不支持模糊搜索。");d.audit(a,a.storeId(),"customer.shared-lookup",BookingService.mask(phone),"精确查询白名单基础字段");var list=d.rows("SELECT name,member_verified,member_grade,original_store_id,shared_note FROM customer_profile WHERE phone=?",phone);return Map.of("found",!list.isEmpty(),"profile",list.isEmpty()?Map.of():list.get(0));}
+    Map<String,Object> lookup(Admin a,String rawPhone){
+        a.require("customers:shared");if(!"true".equals(str(d.one("SELECT setting_value FROM app_setting WHERE setting_key='sharedLookupEnabled'"),"settingValue")))throw error(403,"总部尚未开启品牌基础档案共享。");
+        var parsed=MemberPhone.parse(rawPhone);String phone=parsed.normalized();
+        if(parsed.review()||!phone.matches("1[3-9][0-9]{9}"))throw error(400,"只支持完整手机号精确检索，不支持模糊搜索。");
+        d.audit(a,a.storeId(),"customer.shared-lookup",BookingService.mask(phone),"精确查询白名单基础字段");
+        var list=d.rows("SELECT name,member_verified,member_grade,original_store_id,shared_note FROM customer_profile WHERE phone=?",phone);
+        return Map.of("found",!list.isEmpty(),"profile",list.isEmpty()?Map.of():list.get(0));
+    }
 }

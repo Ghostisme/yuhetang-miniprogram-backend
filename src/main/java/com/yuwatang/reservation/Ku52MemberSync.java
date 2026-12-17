@@ -16,6 +16,8 @@ import static com.yuwatang.reservation.Data.*;
 /** Scheduled worker inbox and read-only source snapshots, independent of customer date filters. */
 @Service
 class Ku52MemberSync {
+    // The colon is not allowed in imported physical store IDs.
+    static final String HQ_SCOPE="ku52:hq",HQ_NAME="裕和堂总部";
     private static final Logger log=LoggerFactory.getLogger(Ku52MemberSync.class);
     private static final String[] LOCKS={"ku52-worker-claim","ku52-snapshot"};
     private static final Set<String> DIAGNOSTIC_CODES=Set.of(("SOURCE_AMOUNT_INVALID SOURCE_STORE_UNMAPPED " +
@@ -195,6 +197,15 @@ class Ku52MemberSync {
     String observed(Map<String,Object> in){
         try{var date=OffsetDateTime.parse(text(in,"observedAt",1,40)).atZoneSameInstant(ZONE).toOffsetDateTime();if(date.isAfter(OffsetDateTime.now(ZONE).plusMinutes(5))||date.isBefore(OffsetDateTime.now(ZONE).minusMinutes(30)))throw new IllegalArgumentException();return date.toString();}catch(Exception e){throw error(400,"源数据采集时间不正确，请重新采集。");}
     }
+    private String bookingStore(String scope){
+        return HQ_SCOPE.equals(scope)?null:str(d.one("SELECT id FROM store WHERE id=?",scope),"id");
+    }
+    private List<Map<String,Object>> snapshotMatches(String table,String referenceColumn,String key,String reference,String store){
+        // NULL is the dedicated HQ scope. The shared snapshot lock serializes the
+        // natural-key checks (SQL UNIQUE allows multiple NULL store IDs).
+        String select="SELECT id,customer_profile_id FROM "+table+" WHERE source_key=? OR ("+referenceColumn+"=? AND store_id";
+        return store==null?d.rows(select+" IS NULL)",key,reference):d.rows(select+"=?)",key,reference,store);
+    }
     Map<String,Object> complete(Map<String,Object> in){
         String customer=text(in,"customerProfileId",1,64),lease=text(in,"leaseToken",1,64),state=text(in,"state",1,24);
         if(!Set.of("READY","NO_MATCH","LOGIN_REQUIRED","ERROR").contains(state))throw error(400,"同步状态不正确。");
@@ -216,14 +227,15 @@ class Ku52MemberSync {
             String historyError=ordersComplete?"":diagnostic(in,"historyError","SOURCE_ORDER_INVALID");
             if((!ordersComplete&&(!orders.isEmpty()||bool(in,"historyComplete")))||(ordersComplete&&!str(in,"historyError").isBlank()))throw error(400,"消费记录与分流状态不一致。");
             if(!bool(in,"cardsComplete")||integer(in,"cardCount",-1)!=cards.size())throw error(400,"卡数量未核对完整，保留上次余额。");
-            long total=amount(in,"sourceTotalFen"),sum=0;var seen=new HashSet<String>();var numbers=new HashSet<String>();
+            long total=amount(in,"sourceTotalFen"),sum=0;var seen=new HashSet<String>();var references=new HashSet<List<String>>();
             for(var card:cards){
-                String key=text(card,"sourceKey",1,100),store=text(card,"storeId",1,64),number=text(card,"cardNumber",1,100);
-                if(!seen.add(key)||!numbers.add(store+":"+number))throw error(409,"源卡重复，不能重复计入余额。");
-                d.one("SELECT id FROM store WHERE id=?",store);long balance=amount(card,"balanceFen");sum=Math.addExact(sum,balance);
+                String key=text(card,"sourceKey",1,100),scope=text(card,"storeId",1,64),number=text(card,"cardNumber",1,100);
+                String store=bookingStore(scope);
+                if(!seen.add(key)||!references.add(List.of(Objects.toString(store,HQ_SCOPE),number)))throw error(409,"源卡重复，不能重复计入余额。");
+                long balance=amount(card,"balanceFen");sum=Math.addExact(sum,balance);
                 int discount=integer(card,"discount",100);if(discount<0||discount>100)throw error(400,"折扣不正确。");
-                var old=d.rows("SELECT id,customer_profile_id FROM ku52_member_card WHERE source_key=? OR (store_id=? AND card_number=?)",key,store,number);
-                if(old.stream().anyMatch(r->!customer.equals(str(r,"customerProfileId"))))throw error(409,"源卡已关联其他客户，请人工核对。");
+                var old=snapshotMatches("ku52_member_card","card_number",key,number,store);
+                if(old.size()>1||old.stream().anyMatch(r->!customer.equals(str(r,"customerProfileId"))))throw error(409,"源卡关联存在冲突，请人工核对。");
                 String cid=old.isEmpty()?"ku52-"+id():str(old.get(0),"id");
                 if(!old.isEmpty())d.update("DELETE FROM ku52_member_card WHERE id=?",cid);
                 d.update("INSERT INTO ku52_member_card VALUES(?,?,?,?,?,?,?,?,?,?,?)",cid,customer,key,store,text(card,"memberNumber",1,100),number,text(card,"label",1,80),balance,discount,text(card,"validity",0,100),at);
@@ -231,14 +243,15 @@ class Ku52MemberSync {
             if(sum!=total)throw error(409,"逐卡余额之和与源账户总额不符，保留上次余额。");
             // Full card snapshots may retire missing cards; failed/partial runs never reach this point.
             for(var old:d.rows("SELECT id,source_key FROM ku52_member_card WHERE customer_profile_id=?",customer))if(!seen.contains(str(old,"sourceKey")))d.update("DELETE FROM ku52_member_card WHERE id=?",old.get("id"));
-            seen.clear();
+            seen.clear();references.clear();
             for(var order:orders){
-                String key=text(order,"sourceKey",1,100),store=text(order,"storeId",1,64),ref=text(order,"referenceNo",1,100);
-                if(!seen.add(key))throw error(409,"源消费记录重复。");d.one("SELECT id FROM store WHERE id=?",store);
+                String key=text(order,"sourceKey",1,100),scope=text(order,"storeId",1,64),ref=text(order,"referenceNo",1,100);
+                String store=bookingStore(scope);
+                if(!seen.add(key)||!references.add(List.of(Objects.toString(store,HQ_SCOPE),ref)))throw error(409,"源消费记录重复。");
                 String business;try{business=OffsetDateTime.parse(text(order,"businessAt",1,40)).atZoneSameInstant(ZONE).toOffsetDateTime().toString();if(OffsetDateTime.parse(business).isAfter(OffsetDateTime.now(ZONE).plusMinutes(5)))throw new IllegalArgumentException();}catch(Exception e){throw error(400,"源消费时间不正确。");}
                 String os=text(order,"status",1,16);if(!Set.of("RECORDED","VOIDED","REVERSED").contains(os))throw error(400,"源消费状态待核实。");
-                var old=d.rows("SELECT id,customer_profile_id FROM ku52_consumption_record WHERE source_key=? OR (store_id=? AND reference_no=?)",key,store,ref);
-                if(old.stream().anyMatch(r->!customer.equals(str(r,"customerProfileId"))))throw error(409,"源订单已关联其他客户。");
+                var old=snapshotMatches("ku52_consumption_record","reference_no",key,ref,store);
+                if(old.size()>1||old.stream().anyMatch(r->!customer.equals(str(r,"customerProfileId"))))throw error(409,"源订单关联存在冲突，请人工核对。");
                 String oid=old.isEmpty()?"ku52-"+id():str(old.get(0),"id");if(!old.isEmpty())d.update("DELETE FROM ku52_consumption_record WHERE id=?",oid);
                 d.update("INSERT INTO ku52_consumption_record VALUES(?,?,?,?,?,?,?,?,?,?)",oid,customer,key,store,ref,text(order,"projectName",1,120),amount(order,"paidFen"),business,os,at);
             }
@@ -253,7 +266,9 @@ class Ku52MemberSync {
     }
     List<Map<String,Object>> accounts(String customer,String store){return accounts(customer,store,false);}
     List<Map<String,Object>> accounts(String customer,String store,boolean sourceOnly){
-        var args=store.isBlank()?new Object[]{customer}:new Object[]{customer,store};
-        return d.rows("SELECT c.id,c.store_id,s.name store_name,c.member_number,c.card_number,c.label,c.balance_fen,c.discount,c.validity,c.source_updated_at updated_at,c.source_updated_at opening_as_of,1 version,'KU52' source FROM ku52_member_card c JOIN store s ON s.id=c.store_id WHERE c.customer_profile_id=?"+(store.isBlank()?"":" AND c.store_id=?")+(sourceOnly?"":" AND NOT EXISTS(SELECT 1 FROM member_wallet w WHERE w.customer_profile_id=c.customer_profile_id AND w.store_id=c.store_id AND (w.external_account=c.card_number OR w.external_account=c.source_key))")+" ORDER BY s.name,c.card_number",args);
+        var args=new ArrayList<Object>(List.of(HQ_SCOPE,HQ_NAME,customer));String filter="";
+        if(HQ_SCOPE.equals(store))filter=" AND c.store_id IS NULL";
+        else if(!store.isBlank()){filter=" AND c.store_id=?";args.add(store);}
+        return d.rows("SELECT c.id,COALESCE(c.store_id,?) store_id,COALESCE(s.name,?) store_name,c.member_number,c.card_number,c.label,c.balance_fen,c.discount,c.validity,c.source_updated_at updated_at,c.source_updated_at opening_as_of,1 version,'KU52' source FROM ku52_member_card c LEFT JOIN store s ON s.id=c.store_id WHERE c.customer_profile_id=?"+filter+(sourceOnly?"":" AND NOT EXISTS(SELECT 1 FROM member_wallet w WHERE w.customer_profile_id=c.customer_profile_id AND w.store_id=c.store_id AND (w.external_account=c.card_number OR w.external_account=c.source_key))")+" ORDER BY store_name,c.card_number",args.toArray());
     }
 }

@@ -64,7 +64,10 @@ class MemberWallets {
         var profile=verified(identity);String pid=str(profile,"customerProfileId");sync.touch(pid);return lookup(pid,"",false);
     }
     Map<String,Object> admin(Admin a,String customer,String store){
-        a.require("wallets:read");if(!a.hq())store=a.storeId();else if(!store.isBlank())d.one("SELECT id FROM store WHERE id=?",store);
+        a.require("wallets:read");
+        if(!a.hq()){
+            store=a.storeId();if(Ku52MemberSync.HQ_SCOPE.equals(store))throw error(404,"记录不存在或不在您的权限范围内。");
+        }else if(!store.isBlank()&&!Ku52MemberSync.HQ_SCOPE.equals(store))d.one("SELECT id FROM store WHERE id=?",store);
         d.one("SELECT id FROM customer_profile WHERE id=?",customer);
         if(!a.hq()&&d.count("SELECT COUNT(*) FROM store_customer WHERE customer_profile_id=? AND store_id=?",customer,store)==0&&d.count("SELECT COUNT(*) FROM member_wallet WHERE customer_profile_id=? AND store_id=?",customer,store)==0&&d.count("SELECT COUNT(*) FROM ku52_member_card WHERE customer_profile_id=? AND store_id=?",customer,store)==0)throw error(404,"记录不存在或不在您的权限范围内。");
         if(source.ku52())sync.touch(customer);return lookup(customer,store,true);
@@ -82,7 +85,11 @@ class MemberWallets {
         d.one("SELECT id FROM member_wallet WHERE id=? AND customer_profile_id=?",wallet,profile.get("customerProfileId"));return ledger(wallet,page,false);
     }
     Map<String,Object> adminLedger(Admin a,String wallet,int page){
-        a.require("wallets:read");if(wallet.startsWith("ku52-")){var c=d.one("SELECT store_id FROM ku52_member_card WHERE id=?",wallet);a.store(str(c,"storeId"));return Map.of("items",List.of(),"total",0,"page",page,"pageSize",20,"readOnlySource",true);}
+        a.require("wallets:read");if(wallet.startsWith("ku52-")){
+            var c=d.one("SELECT store_id FROM ku52_member_card WHERE id=?",wallet);
+            if(c.get("storeId")==null&&!a.hq())throw error(404,"记录不存在或不在您的权限范围内。");
+            a.store(str(c,"storeId"));return Map.of("items",List.of(),"total",0,"page",page,"pageSize",20,"readOnlySource",true);
+        }
         source.requireLocal();
         var w=d.one("SELECT * FROM member_wallet WHERE id=?",wallet);a.store(str(w,"storeId"));return ledger(wallet,page,true);
     }
