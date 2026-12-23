@@ -9,7 +9,7 @@ final class RbacPolicy {
     static final Set<String> SUPER_ADMIN_ONLY=Set.of(DesktopAlerts.PERMISSION);
     static final Set<String> HEADQUARTERS_ONLY=Set.of("content:write","content:publish","roles:write",
         "chat:route","customers:master","appointments:export","customers:export","imports:write","integrations:read","integrations:write",
-        "wechat-menu:read","wechat-menu:write","wechat-menu:publish","service-replies:read","service-replies:write","wallets:opening",DesktopAlerts.PERMISSION,DesktopAlerts.VOLUME_PERMISSION);
+        "wechat-menu:read","wechat-menu:write","wechat-menu:publish","service-replies:read","service-replies:write","lottery:read","lottery:write","lottery:rules","wallets:opening",DesktopAlerts.PERMISSION,DesktopAlerts.VOLUME_PERMISSION);
     static final Map<String,List<String>> REQUIRES=Map.ofEntries(
         Map.entry("integrations:write",List.of("integrations:read")),
         Map.entry("wallets:read",List.of("customers:read")),
@@ -18,6 +18,8 @@ final class RbacPolicy {
         Map.entry("wechat-menu:write",List.of("wechat-menu:read")),
         Map.entry("wechat-menu:publish",List.of("wechat-menu:read")),
         Map.entry("service-replies:write",List.of("service-replies:read")),
+        Map.entry("lottery:write",List.of("lottery:read")),
+        Map.entry("lottery:rules",List.of("lottery:read")),
         Map.entry("services:write",List.of("services:read")),
         Map.entry("content:write",List.of("content:read")),
         Map.entry("content:publish",List.of("content:read")),
