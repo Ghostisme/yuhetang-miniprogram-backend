@@ -7,6 +7,8 @@ import java.util.random.RandomGenerator;
 final class LotteryRules {
     private LotteryRules() {}
     static final int NORMAL_WEIGHT = 100, MAX_WEIGHT = 10000;
+    /** Upper bound after stacked multipliers; keeps the next multiplication and the total of all people within long. */
+    static final long WEIGHT_CAP = 1_000_000_000_000L;
 
     record Person(String id, String dept, String label, Set<String> tags, String hireDate,
                   boolean drawable, boolean signed, int weight) {}
@@ -41,7 +43,7 @@ final class LotteryRules {
                 case "ONLY_PRIZES" -> { if (!rule.prizes().contains(prize.code())) return 0; }
                 case "EXCLUDE_PRIZES" -> { if (rule.prizes().contains(prize.code())) return 0; }
                 case "WEIGHT" -> {
-                    if (rule.prizes().isEmpty() || rule.prizes().contains(prize.code())) weight = weight * rule.percent() / 100;
+                    if (rule.prizes().isEmpty() || rule.prizes().contains(prize.code())) weight = Math.min(WEIGHT_CAP, weight * rule.percent() / 100);
                 }
                 default -> throw new IllegalArgumentException("Unknown lottery effect " + rule.effect());
             }

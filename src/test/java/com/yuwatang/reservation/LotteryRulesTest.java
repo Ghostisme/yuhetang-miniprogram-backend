@@ -45,4 +45,17 @@ class LotteryRulesTest {
         assertEquals(50_000L,LotteryRules.weight(person("t",100,"","新人"),p,settings(new Rule(true,"TAG","新人",false,"WEIGHT",Set.of(),50))));
         assertEquals(0L,LotteryRules.weight(person("t",100,"","新人"),p,settings(new Rule(true,"TAG","新人",false,"EXCLUDE_PRIZES",Set.of("p1"),100))));
     }
+    @Test void stackedMaximumRulesNeverOverflow(){
+        var p=prize("p1",300,Set.of());
+        for(int stacked=1;stacked<=50;stacked++){
+            var boost=new Rule[stacked];Arrays.fill(boost,new Rule(true,"TAG","加倍",false,"WEIGHT",Set.of(),1000));
+            var people=new ArrayList<Person>();people.add(person("normal",100,""));
+            for(int i=0;i<299;i++)people.add(person("boosted"+i,LotteryRules.MAX_WEIGHT,"","加倍"));
+            var eligible=LotteryRules.eligible(p,List.of(p),people,settings(boost),Set.of(),Set.of());
+            assertEquals(300,eligible.size(),"rules: "+stacked);
+            assertTrue(eligible.get("boosted0")>eligible.get("normal"),"rules: "+stacked);
+            assertTrue(eligible.values().stream().reduce(0L,Math::addExact)>0);
+            assertEquals(300,new HashSet<>(LotteryRules.choose(eligible,List.of(),300,new Random(stacked))).size());
+        }
+    }
 }
