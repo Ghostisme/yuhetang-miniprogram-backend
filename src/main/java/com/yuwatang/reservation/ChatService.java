@@ -31,10 +31,46 @@ class ChatService {
         String store=str(entries.get(0),"storeId");
         return store.isEmpty()||d.count("SELECT COUNT(*) FROM store WHERE id=? AND enabled=TRUE",store)==1?store:null;
     }
-    @Transactional public Map<String,Object> entry(String customer,String store){customers.require(customer);store(store);String token="yht_"+id().replace("-","");d.update("DELETE FROM chat_entry WHERE expires_at<?",Instant.now().getEpochSecond());d.update("INSERT INTO chat_entry VALUES(?,?,?,?)",token,openid(customer),store,Instant.now().getEpochSecond()+86400);return Map.of("sessionFrom",token);}
+    String defaultStoreId(){
+        var setting=d.rows("SELECT setting_value FROM app_setting WHERE setting_key='customerChatDefaultStoreId'");
+        if(setting.isEmpty())return "";
+        String target=str(setting.get(0),"settingValue");
+        return target.isBlank()||d.count("SELECT COUNT(*) FROM store WHERE id=? AND enabled=TRUE",target)==0?"":target;
+    }
+    String routeTarget(String requested){if(!requested.isBlank()){store(requested);return requested;}return defaultStoreId();}
+    Map<String,Object> routedConversation(String openid,String channel,String target,Map<String,Object> previous){
+        if(target.isBlank())return previous!=null?previous:conversation(openid,channel,"");
+        if(previous!=null&&str(previous,"storeId").isBlank()){
+            var existing=d.rows("SELECT * FROM chat_conversation WHERE openid=? AND channel=? AND store_id=?",openid,channel,target);
+            if(!existing.isEmpty())return existing.get(0);
+            if(d.update("UPDATE chat_conversation SET store_id=?,updated_at=? WHERE id=? AND store_id=''",target,now(),previous.get("id"))==1)return d.one("SELECT * FROM chat_conversation WHERE id=?",previous.get("id"));
+        }
+        return conversation(openid,channel,target);
+    }
+    void requireRoutingAdmin(Admin a){a.require("chat:routing-config");AdminService.hq(a);}
+    Map<String,Object> routingConfig(Admin a){
+        requireRoutingAdmin(a);var setting=d.rows("SELECT setting_value FROM app_setting WHERE setting_key='customerChatDefaultStoreId'");String target=setting.isEmpty()?"":str(setting.get(0),"settingValue");var store=target.isBlank()?List.<Map<String,Object>>of():d.rows("SELECT id,name,enabled FROM store WHERE id=?",target);
+        return Map.of("defaultStoreId",target,"defaultStoreName",store.isEmpty()?"":str(store.get(0),"name"),"defaultStoreEnabled",!store.isEmpty()&&bool(store.get(0),"enabled"),"unassignedCount",d.count("SELECT COUNT(*) FROM chat_conversation WHERE store_id=''"));
+    }
+    @Transactional public Map<String,Object> saveRoutingConfig(Admin a,String target){
+        requireRoutingAdmin(a);if(target.isBlank())throw error(400,"请选择总部客服默认接待门店。");var store=catalog.store(target);if(!bool(store,"enabled"))throw error(400,"默认接待门店必须处于启用状态。");
+        lock();if(d.update("UPDATE app_setting SET setting_value=? WHERE setting_key='customerChatDefaultStoreId'",target)==0)d.update("INSERT INTO app_setting VALUES('customerChatDefaultStoreId',?)",target);
+        d.audit(a,target,"chat.default-store.save",target,"更新总部客服默认接待门店");return routingConfig(a);
+    }
+    @Transactional public Map<String,Object> applyDefaultStore(Admin a){
+        requireRoutingAdmin(a);lock();String target=defaultStoreId();if(target.isBlank())throw error(409,"请先配置一个启用中的总部客服默认接待门店。");
+        var rows=d.rows("SELECT id,openid,channel FROM chat_conversation WHERE store_id='' ORDER BY updated_at,id FOR UPDATE");int moved=0,skipped=0;
+        for(var row:rows){
+            if(d.count("SELECT COUNT(*) FROM chat_conversation WHERE openid=? AND channel=? AND store_id=?",row.get("openid"),row.get("channel"),target)>0){skipped++;continue;}
+            moved+=d.update("UPDATE chat_conversation SET store_id=?,updated_at=? WHERE id=? AND store_id=''",target,now(),row.get("id"));
+        }
+        d.audit(a,target,"chat.default-store.apply",target,"总部待分配会话转入默认门店：已分配="+moved+"，冲突保留="+skipped);
+        return Map.of("defaultStoreId",target,"moved",moved,"skipped",skipped,"unassignedCount",d.count("SELECT COUNT(*) FROM chat_conversation WHERE store_id=''"));
+    }
+    @Transactional public Map<String,Object> entry(String customer,String store){customers.require(customer);String target=routeTarget(store);String token="yht_"+id().replace("-","");d.update("DELETE FROM chat_entry WHERE expires_at<?",Instant.now().getEpochSecond());d.update("INSERT INTO chat_entry VALUES(?,?,?,?)",token,openid(customer),target,Instant.now().getEpochSecond()+86400);return Map.of("sessionFrom",token);}
     List<Map<String,Object>> conversations(String openid,String channel,String store){return d.rows("SELECT * FROM chat_conversation WHERE openid=? AND channel=? AND store_id=? ORDER BY CASE WHEN status='RESOLVED' THEN 1 ELSE 0 END,created_at DESC,id DESC LIMIT 1",openid,channel,store);}
     Map<String,Object> conversation(String openid,String channel,String store){var list=conversations(openid,channel,store);if(!list.isEmpty()&&!"RESOLVED".equals(list.get(0).get("status")))return list.get(0);String cid=id();String name="访客";var accounts=d.rows("SELECT a.display_name FROM customer_account a JOIN customer_identity i ON i.id=a.identity_id WHERE i.openid=?",openid);if(!accounts.isEmpty()&&!str(accounts.get(0),"displayName").isBlank())name=str(accounts.get(0),"displayName");var bookings=d.rows("SELECT customer_name FROM appointment a JOIN customer_identity c ON c.id=a.customer_id WHERE c.openid=? ORDER BY a.created_at DESC LIMIT 1",openid);if(name.equals("访客")&&!bookings.isEmpty())name=str(bookings.get(0),"customerName");d.update("INSERT INTO chat_conversation(id,openid,channel,store_id,display_name,status,last_preview,created_at,updated_at) VALUES(?,?,?,?,?,'OPEN','',?,?)",cid,openid,channel,store,name,now(),now());return d.one("SELECT * FROM chat_conversation WHERE id=?",cid);}
-    @Transactional public Map<String,Object> webOpen(String customer,String store){customers.require(customer);store(store);lock();var list=conversations(openid(customer),"WEB",store);return publicConversation(list.isEmpty()?conversation(openid(customer),"WEB",store):list.get(0));}
+    @Transactional public Map<String,Object> webOpen(String customer,String store){customers.require(customer);lock();String openid=openid(customer),target=routeTarget(store);var list=conversations(openid,"WEB",target);if(!list.isEmpty())return publicConversation(list.get(0));var hq=store.isBlank()?d.rows("SELECT * FROM chat_conversation WHERE openid=? AND channel='WEB' AND store_id=''",openid):List.<Map<String,Object>>of();return publicConversation(routedConversation(openid,"WEB",target,hq.isEmpty()?null:hq.get(0)));}
     @Transactional public Map<String,Object> webRestart(String customer,String cid){lock();var c=owned(customer,cid);store(str(c,"storeId"));if(!"RESOLVED".equals(c.get("status")))throw error(409,"当前咨询尚未结束，请继续当前对话。");return publicConversation(conversation(openid(customer),"WEB",str(c,"storeId")));}
     Map<String,Object> owned(String customer,String id){var c=d.one("SELECT * FROM chat_conversation WHERE id=? AND channel='WEB' AND openid=?",id,openid(customer));customers.require(customer);return c;}
     Map<String,Object> scoped(Admin a,String id){var c=d.one("SELECT * FROM chat_conversation WHERE id=?",id);a.store(str(c,"storeId"));return c;}
@@ -147,10 +183,10 @@ class ChatService {
         Map<String,Object> c=null;var routes=d.rows("SELECT r.event_time,c.* FROM chat_route r JOIN chat_conversation c ON c.id=r.conversation_id WHERE r.openid=?",openid);String entry=str(in,"SessionFrom");
         if(kind.equals("event")&&!entry.isBlank()){
             String store=entryStore(openid,entry,current);
-            if(store!=null&&(routes.isEmpty()||time>=((Number)routes.get(0).get("eventTime")).longValue())){var previous=conversations(openid,"WECHAT",store);c=previous.isEmpty()?conversation(openid,"WECHAT",store):previous.get(0);}
+            if(store!=null&&(routes.isEmpty()||time>=((Number)routes.get(0).get("eventTime")).longValue())){String target=routeTarget(store);var previous=conversations(openid,"WECHAT",target);c=previous.isEmpty()?routedConversation(openid,"WECHAT",target,store.isBlank()&&!routes.isEmpty()?routes.get(0):null):previous.get(0);}
         }
-        if(c==null&&!routes.isEmpty())c=routes.get(0);
-        if(c==null){var last=d.rows("SELECT a.store_id FROM appointment a JOIN customer_identity u ON u.id=a.customer_id WHERE u.openid=? ORDER BY a.created_at DESC LIMIT 1",openid);c=conversation(openid,"WECHAT",last.isEmpty()?"":str(last.get(0),"storeId"));}
+        if(c==null&&!routes.isEmpty()){c=routes.get(0);if(str(c,"storeId").isBlank())c=routedConversation(openid,"WECHAT",routeTarget(""),c);}
+        if(c==null){var last=d.rows("SELECT a.store_id FROM appointment a JOIN customer_identity u ON u.id=a.customer_id WHERE u.openid=? ORDER BY a.created_at DESC LIMIT 1",openid);String target=last.isEmpty()?routeTarget(""):str(last.get(0),"storeId");c=routedConversation(openid,"WECHAT",target,null);}
         String cid=str(c,"id");c=d.one("SELECT * FROM chat_conversation WHERE id=? FOR UPDATE",cid);
         boolean historical=false;
         if("RESOLVED".equals(c.get("status"))){

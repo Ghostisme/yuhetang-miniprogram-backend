@@ -8,7 +8,7 @@ final class RbacPolicy {
     private RbacPolicy() {}
     static final Set<String> SUPER_ADMIN_ONLY=Set.of(DesktopAlerts.PERMISSION);
     static final Set<String> HEADQUARTERS_ONLY=Set.of("content:write","content:publish","roles:write",
-        "chat:route","customers:master","appointments:export","customers:export","imports:write","integrations:read","integrations:write",
+        "chat:route","chat:routing-config","customers:master","appointments:export","customers:export","imports:write","integrations:read","integrations:write",
         "wechat-menu:read","wechat-menu:write","wechat-menu:publish","service-replies:read","service-replies:write","wallets:opening",DesktopAlerts.PERMISSION,DesktopAlerts.VOLUME_PERMISSION);
     static final Map<String,List<String>> REQUIRES=Map.ofEntries(
         Map.entry("integrations:write",List.of("integrations:read")),
