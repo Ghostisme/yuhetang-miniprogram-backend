@@ -88,6 +88,18 @@ public class WechatGateway {
         if(info.get("watermark") instanceof Map<?,?> watermark&&!appId.equals(Objects.toString(watermark.get("appid"),"")))throw error(502,"手机号授权与当前小程序不一致，请重新授权。");
         return phone;
     }
+    /** Unlimited mini-program code. Success is image bytes; failures are a JSON body with errcode. */
+    byte[] miniProgramCode(String scene,String page,String version){
+        byte[] payload,body;
+        try{payload=json.writeValueAsBytes(Map.of("scene",scene,"page",page,"check_path",version.equals("release"),"env_version",version,"width",860));}
+        catch(com.fasterxml.jackson.core.JsonProcessingException e){throw new ExchangeException("INVALID_REQUEST","微信请求内容无法生成 JSON。");}
+        try{body=http.post().uri("https://api.weixin.qq.com/wxa/getwxacodeunlimit?access_token="+enc(access(false))).contentType(MediaType.APPLICATION_JSON).contentLength(payload.length).body(payload).retrieve().body(byte[].class);}
+        catch(RestClientException e){throw transportFailure(e);}
+        if(body!=null&&body.length>3&&((body[0]==(byte)0x89&&body[1]=='P')||(body[0]==(byte)0xff&&body[1]==(byte)0xd8)))return body;
+        int code=integer(response(body),"errcode",-1);
+        if(Set.of(40001,40014,42001).contains(code))invalidateAccess(false);
+        throw error(502,code==41030?"当前线上版本还没有抽奖页面，请先发布包含该页面的小程序，或改用体验版二维码。":"微信未生成小程序码（错误码 "+code+"），请稍后重试。");
+    }
     synchronized void invalidateAccess(boolean service){cache.remove(service?"service":"mini");}
     List<Map<String,Object>> notificationTemplates(boolean service){
         String path=service?"cgi-bin/template/get_all_private_template":"wxaapi/newtmpl/gettemplate";
