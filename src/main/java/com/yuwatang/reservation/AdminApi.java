@@ -23,6 +23,7 @@ class AdminApi {
     @GetMapping("/stores/{id}/rules") @Permit("rules:write")Map<String,Object> rules(HttpServletRequest r,@PathVariable String id){auth.admin(r).store(id);return catalog.rules(id);}
     @PutMapping("/stores/{id}/rules") @Permit("rules:write")Map<String,Object> rules(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){return catalog.saveRules(auth.admin(r),id,in);}
     @PutMapping("/stores/{id}/slots") @Permit("rules:write")Map<String,Object> slots(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){catalog.slotOverride(auth.admin(r),id,in);return Map.of("saved",true);}
+    @PostMapping("/stores/slots/bulk-close") @Permit("rules:write")Map<String,Object> bulkCloseSlots(HttpServletRequest r,@RequestBody Map<String,Object> in){return catalog.bulkCloseSlots(auth.admin(r),in);}
     @GetMapping("/stores/{id}/slots") @Permit("rules:write")List<Map<String,Object>> slotOverrides(HttpServletRequest r,@PathVariable String id){auth.admin(r).store(id);return catalog.slotOverrides(id);}
     @DeleteMapping("/stores/{id}/slots") @Permit("rules:write")Map<String,Object> deleteSlotOverride(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){return catalog.deleteSlotOverride(auth.admin(r),id,in);}
     @GetMapping("/therapists") @Permit("therapists:read")List<Map<String,Object>> therapists(HttpServletRequest r,@RequestParam(defaultValue="") String storeId){return service.therapists(auth.admin(r),storeId);}

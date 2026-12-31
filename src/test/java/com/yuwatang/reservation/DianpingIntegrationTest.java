@@ -138,7 +138,7 @@ class DianpingIntegrationTest {
     @Test void conversionFailsOnCapacityDisabledItemsStaleRevisionAndMissingFullPhone()throws Exception{
         mappings();var row=order("DP-1");row.put("phone","139****3501");upload("orders",List.of(row),true,hq,200);var order=storedOrder();var input=conversion(order);convert(order,manager,input,400);
         input.put("phone","13900003501");input.put("revision",0);convert(order,manager,input,409);input.put("revision",order.get("revision"));
-        d.update("INSERT INTO slot_override VALUES(?,?,?,?,?)","yuyao",input.get("date"),"10:00",0,true);convert(order,manager,input,409);assertEquals(0,d.count("SELECT COUNT(*) FROM appointment"));assertNull(storedOrder().get("appointmentId"));
+        d.update("INSERT INTO slot_override(store_id,booking_date,start_time,capacity,closed) VALUES(?,?,?,?,?)","yuyao",input.get("date"),"10:00",0,true);convert(order,manager,input,409);assertEquals(0,d.count("SELECT COUNT(*) FROM appointment"));assertNull(storedOrder().get("appointmentId"));
         d.update("DELETE FROM slot_override");var profile=new LinkedHashMap<>(catalog.storeServices("yuyao",false).stream().filter(s->str(s,"id").equals("moxa")).findFirst().orElseThrow());profile.put("enabled",false);catalog.saveStoreService(new Admin("hq","总部",null,Set.of("hq"),Set.of(),true),"yuyao","moxa",profile);convert(order,manager,input,400);
     }
     @Test void platformUpdatesFlagLinkedAppointmentsForReviewWithoutCancellingThem()throws Exception{

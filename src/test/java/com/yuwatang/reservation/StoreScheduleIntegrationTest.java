@@ -160,8 +160,8 @@ class StoreScheduleIntegrationTest {
         var error=assertThrows(ResponseStatusException.class,()->catalog.slots(store,future));assertEquals(400,error.getStatusCode().value());
     }
     @Test void legacyOverlapCanBeCleanedUpWithoutReopeningExplicitRestDays()throws Exception{
-        d.update("INSERT INTO slot_override VALUES(?,?,?,?,?)",store,day,"*",6,false);
-        d.update("INSERT INTO slot_override VALUES(?,?,?,?,?)",store,day,"13:00",4,true);
+        d.update("INSERT INTO slot_override(store_id,booking_date,start_time,capacity,closed) VALUES(?,?,?,?,?)",store,day,"*",6,false);
+        d.update("INSERT INTO slot_override(store_id,booking_date,start_time,capacity,closed) VALUES(?,?,?,?,?)",store,day,"13:00",4,true);
         assertEquals(0,capacity(day,"13:00"));assertEquals(0,integer(publicSlot(day,"13:00"),"capacity",-1));assertEquals(6,capacity(day,"10:00"));
         var rules=Bootstrap.defaultRules();rules.put("closedDates",List.of(day));d.update("UPDATE store SET rules_json=? WHERE id=?",d.stringify(rules),store);
         request(delete(path),manager,deletion(day,"*",6,false),200);request(delete(path),manager,deletion(day,"13:00",4,true),200);
@@ -169,9 +169,9 @@ class StoreScheduleIntegrationTest {
     }
     @Test void changingRulesCannotOrphanTemporaryStartTimes()throws Exception{
         catalog.slotOverride(hq,store,input(day,"10:15",4,true));var rules=Bootstrap.defaultRules();rules.put("interval",30);
-        request(put("/api/admin/stores/yuyao/rules"),manager,rules,409);assertEquals(15,integer(catalog.rules(store),"interval",0));
-        request(delete(path),manager,deletion(day,"10:15",4,true),200);
-        request(put("/api/admin/stores/yuyao/rules"),manager,rules,200);
+        request(put("/api/admin/stores/yuyao/rules"),manager,rules,200);assertEquals(30,integer(catalog.rules(store),"interval",0));
+        assertEquals(4,capacity(day,"10:00"));assertEquals(0,capacity(day,"10:15"));
+        request(delete(path),manager,deletion(day,"10:15",4,true),200);assertEquals(4,capacity(day,"10:15"));
     }
     @Test void legacySameKeyUpsertRemainsCompatibleButStillChecksSafety()throws Exception{
         var body=input(day,"10:00",5,false);body.remove("createOnly");request(put(path),manager,body,200);
@@ -187,7 +187,7 @@ class StoreScheduleIntegrationTest {
         }finally{executor.shutdownNow();}
     }
     @Test void expiredLegacyRecordCanStillBeDeleted()throws Exception{
-        String yesterday=LocalDate.now(ZONE).minusDays(1).toString();d.update("INSERT INTO slot_override VALUES(?,?,?,?,?)",store,yesterday,"*",4,true);
+        String yesterday=LocalDate.now(ZONE).minusDays(1).toString();d.update("INSERT INTO slot_override(store_id,booking_date,start_time,capacity,closed) VALUES(?,?,?,?,?)",store,yesterday,"*",4,true);
         request(delete(path),manager,deletion(yesterday,"*",4,true),200);assertEquals(0,d.count("SELECT COUNT(*) FROM slot_override"));
     }
 }

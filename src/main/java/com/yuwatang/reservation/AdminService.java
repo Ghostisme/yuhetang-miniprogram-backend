@@ -4,6 +4,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import java.util.*;
 import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import static com.yuwatang.reservation.Data.*;
 
 @Service
@@ -13,8 +15,39 @@ class AdminService {
     String scope(Admin a,String requested){if(a.hq()){if(requested!=null&&!requested.isBlank())catalog.store(requested);return requested==null?"":requested;}if(requested!=null&&!requested.isBlank())a.store(requested);return a.storeId();}
     List<Map<String,Object>> therapists(Admin a,String requested){String store=scope(a,requested);return store.isEmpty()?catalog.allTherapists():catalog.therapists(store,false);}
     record Query(String where,List<Object> args){}
-    Query appointmentQuery(Admin a,Map<String,String> filters){String store=scope(a,filters.get("storeId"));StringBuilder sql=new StringBuilder(" WHERE 1=1");List<Object> args=new ArrayList<>();if(!store.isEmpty()){sql.append(" AND store_id=?");args.add(store);}String[] keys={"status","from","to"},fields={"status=?","booking_date>=?","booking_date<=?"};for(int i=0;i<keys.length;i++){String val=filters.get(keys[i]);if(val!=null&&!val.isBlank()){if(i==0&&val.equals("RESCHEDULE_PENDING")){sql.append(" AND EXISTS (SELECT 1 FROM appointment_reschedule ar WHERE ar.appointment_id=appointment.id AND ar.status='PENDING' AND ar.expires_at>?)");args.add(now());}else{if(i>0)LocalDate.parse(val);sql.append(" AND ").append(fields[i]);args.add(val);}}}String q=filters.get("search");if(q!=null&&!q.isBlank()){if(q.length()>80)throw error(400,"搜索条件过长。");sql.append(" AND (customer_name LIKE ? OR phone LIKE ? OR id LIKE ?)");for(int i=0;i<3;i++)args.add("%"+q.trim().replace("%","").replace("_","")+"%");}return new Query(sql.toString(),args);}
-    Map<String,Object> appointments(Admin a,Map<String,String> filters){Query q=appointmentQuery(a,filters);int page=Math.max(1,Math.min(100000,parse(filters.get("page"),1))),size=Math.max(1,Math.min(100,parse(filters.get("pageSize"),20)));int total=d.count("SELECT COUNT(*) FROM appointment"+q.where,q.args.toArray());List<Object> args=new ArrayList<>(q.args);args.add(size);args.add((page-1)*size);return Map.of("items",bookings.views(d.rows("SELECT * FROM appointment"+q.where+" ORDER BY created_at DESC LIMIT ? OFFSET ?",args.toArray()),true),"total",total,"page",page,"pageSize",size);}
+    Query appointmentQuery(Admin a,Map<String,String> filters){
+        String store=scope(a,filters.get("storeId"));
+        StringBuilder sql=new StringBuilder(" WHERE 1=1");List<Object> args=new ArrayList<>();
+        if(!store.isEmpty()){sql.append(" AND store_id=?");args.add(store);}
+        String status=filters.get("status");
+        if(status!=null&&!status.isBlank()){
+            if(status.equals("RESCHEDULE_PENDING")){sql.append(" AND EXISTS (SELECT 1 FROM appointment_reschedule ar WHERE ar.appointment_id=appointment.id AND ar.status='PENDING' AND ar.expires_at>?)");args.add(now());}
+            else {sql.append(" AND status=?");args.add(status);}
+        }
+        String from=filters.get("from"),to=filters.get("to");
+        if(from!=null&&!from.isBlank()){LocalDate.parse(from);sql.append(" AND booking_date>=?");args.add(from);}
+        if(to!=null&&!to.isBlank()){LocalDate.parse(to);sql.append(" AND booking_date<=?");args.add(to);}
+        String startFrom=filters.get("startFrom"),startTo=filters.get("startTo");
+        if(startFrom!=null&&!startFrom.isBlank()){validTime(startFrom);sql.append(" AND start_time>=?");args.add(startFrom);}
+        if(startTo!=null&&!startTo.isBlank()){validTime(startTo);sql.append(" AND start_time<=?");args.add(startTo);}
+        String createdFrom=filters.get("createdFrom"),createdTo=filters.get("createdTo");
+        if(createdFrom!=null&&!createdFrom.isBlank()){LocalDate.parse(createdFrom);sql.append(" AND created_at>=?");args.add(createdFrom+"T00:00:00+08:00");}
+        if(createdTo!=null&&!createdTo.isBlank()){LocalDate end=LocalDate.parse(createdTo).plusDays(1);sql.append(" AND created_at<?");args.add(end+"T00:00:00+08:00");}
+        String q=filters.get("search");
+        if(q!=null&&!q.isBlank()){if(q.length()>80)throw error(400,"搜索条件过长。");sql.append(" AND (customer_name LIKE ? OR phone LIKE ? OR id LIKE ?)");for(int i=0;i<3;i++)args.add("%"+q.trim().replace("%","").replace("_","")+"%");}
+        return new Query(sql.toString(),args);
+    }
+    private void validTime(String value){try{LocalTime.parse(value,DateTimeFormatter.ofPattern("HH:mm"));}catch(Exception e){throw error(400,"预约时间筛选格式不正确，请使用 HH:mm。");}}
+    String appointmentOrder(String value){
+        return switch(value==null||value.isBlank()?"arrival_desc":value){
+            case "arrival_desc" -> "booking_date DESC,start_time DESC,created_at DESC,id DESC";
+            case "arrival_asc" -> "booking_date ASC,start_time ASC,created_at ASC,id ASC";
+            case "created_desc" -> "created_at DESC,id DESC";
+            case "created_asc" -> "created_at ASC,id ASC";
+            default -> throw error(400,"预约排序条件不正确。");
+        };
+    }
+    Map<String,Object> appointments(Admin a,Map<String,String> filters){Query q=appointmentQuery(a,filters);int page=Math.max(1,Math.min(100000,parse(filters.get("page"),1))),size=Math.max(1,Math.min(100,parse(filters.get("pageSize"),20)));int total=d.count("SELECT COUNT(*) FROM appointment"+q.where,q.args.toArray());List<Object> args=new ArrayList<>(q.args);args.add(size);args.add((page-1)*size);return Map.of("items",bookings.views(d.rows("SELECT * FROM appointment"+q.where+" ORDER BY "+appointmentOrder(filters.get("sort"))+" LIMIT ? OFFSET ?",args.toArray()),true),"total",total,"page",page,"pageSize",size);}
     int parse(String s,int def){try{return s==null?def:Integer.parseInt(s);}catch(Exception e){throw error(400,"分页参数不正确。");}}
     Map<String,Object> dashboard(Admin a,String store){
         String s=scope(a,store);String where=s.isEmpty()?"":" WHERE store_id=?";
