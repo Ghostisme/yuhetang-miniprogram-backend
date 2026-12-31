@@ -55,6 +55,10 @@ class StoreChatIntegrationTest {
     @BeforeEach void reset(){
         for(String table:List.of("chat_route","chat_message","chat_receipt","chat_entry","chat_conversation","store_service",
                 "notification_outbox","pms_outbox","appointment_history","appointment","slot_override","store_customer","customer_profile","subscription_grant"))d.update("DELETE FROM "+table);
+        // Keep the production default-store migration in place, while allowing
+        // tests that explicitly exercise an unrouted/HQ conversation to opt out.
+        d.update("DELETE FROM app_setting WHERE setting_key='customerChatDefaultStoreId'");
+        d.update("INSERT INTO app_setting(setting_key,setting_value) VALUES('customerChatDefaultStoreId','changde')");
         d.update("UPDATE site_config SET published_json=? WHERE id='brand'",published);
         for(var s:stores)d.update("UPDATE store SET profile_json=?,enabled=?,rules_json=? WHERE id=?",s.get("profileJson"),s.get("enabled"),d.stringify(Bootstrap.defaultRules()),s.get("id"));
         security.limits.clear();
@@ -458,6 +462,7 @@ class StoreChatIntegrationTest {
     }
 
     @Test void directNativeStoreSwitchKeepsHistoryAndCanReturnToHeadquarters()throws Exception{
+        d.update("DELETE FROM app_setting WHERE setting_key='customerChatDefaultStoreId'");
         long time=epoch()-3;String first=directNativeEntry("yht-store:yuyao",time);
         nativeText("先咨询余姚店",time,"native-switch-001");
         String next=directNativeEntry("yht-store:bai-le-men",time+2);
@@ -465,7 +470,9 @@ class StoreChatIntegrationTest {
         assertEquals(next,directNativeEntry("yht-store:yuyao",time+1),"late events must not restore the previous store");
         json(send(post("/api/admin/chats/"+first+"/messages"),manager,message("旧门店回复",id())),409);
         assertEquals(1,d.count("SELECT COUNT(*) FROM chat_message WHERE conversation_id=?",first));
-        String brand=directNativeEntry("yht-store:",time+3);assertEquals("",conversation(brand).get("storeId"));
+        // An empty native context must preserve the latest explicitly selected
+        // store; only an actually unassigned conversation belongs to HQ.
+        String brand=directNativeEntry("yht-store:",time+3);assertEquals("bai-le-men",conversation(brand).get("storeId"));
         response(send(get("/api/admin/chats/"+brand+"/messages"),manager,null),404);
         nativeText("请总部协助",epoch(),"native-brand-001");
         assertEquals(1,items(json(send(get("/api/admin/chats/"+brand+"/messages"),hq,null),200)).size());
@@ -677,6 +684,7 @@ class StoreChatIntegrationTest {
     }
 
     @Test void headquartersCanAssignUnroutedConversationsWithoutExposingOtherStores()throws Exception{
+        d.update("DELETE FROM app_setting WHERE setting_key='customerChatDefaultStoreId'");
         String cid=web("");webSend(cid,"请协助选择门店",id());
         assertEquals(0,integer(json(send(get("/api/admin/chats"),manager,null),200),"total",-1));
         json(send(patch("/api/admin/chats/"+cid+"/route"),manager,Map.of("storeId","yuyao")),403);
