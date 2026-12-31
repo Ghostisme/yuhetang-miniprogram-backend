@@ -574,6 +574,7 @@ class LotteryService {
         var event = eventByScene(scene, true);
         String id = str(event, "id");
         if (!bool(config(event), "signInOpen")) throw error(409, "签到尚未开放或已结束。");
+        if (participantId.isBlank()) return autoSign(scene, customer, id);
         var found = d.rows("SELECT * FROM lottery_participant WHERE id=? AND event_id=? AND enabled=TRUE", participantId, id);
         if (found.isEmpty()) throw error(404, "名单中没有找到该人员，请重新选择。");
         var person = found.get(0);
@@ -586,6 +587,90 @@ class LotteryService {
         } else sign(id, participantId, customer, "SCAN");
         d.update("DELETE FROM lottery_walkin WHERE event_id=? AND customer_id=? AND status='PENDING'", id, customer);
         return mine(scene, customer);
+    }
+
+    /**
+     * Resolve the signed-in WeChat identity without asking the guest to choose a store or
+     * type their name. The account/profile and recent reservation snapshots are the only
+     * identity clues used. A unique match is signed immediately; an ambiguous or missing
+     * match becomes a staff-review walk-in so the guest still completes the check-in action.
+     */
+    private Map<String,Object> autoSign(String scene, String customer, String eventId) {
+        var already = d.rows("SELECT * FROM lottery_participant WHERE event_id=? AND customer_id=? AND enabled=TRUE", eventId, customer);
+        if (!already.isEmpty()) return mine(scene, customer);
+        var clues = customerClues(customer);
+        var candidates = autoCandidates(eventId, clues);
+        if (candidates.size() != 1) {
+            queueWalkin(eventId, customer, str(clues, "name"), str(clues, "dept"));
+            return mine(scene, customer);
+        }
+        var person = candidates.get(0);
+        if (person.get("signedAt") != null) {
+            if (!str(person, "customerId").isEmpty() && !customer.equals(str(person, "customerId")))
+                throw error(409, "系统找到的名单已被其他微信签到，请联系现场工作人员。");
+            d.update("UPDATE lottery_participant SET customer_id=? WHERE id=?", customer, person.get("id"));
+        } else sign(eventId, str(person, "id"), customer, "AUTO");
+        d.update("DELETE FROM lottery_walkin WHERE event_id=? AND customer_id=? AND status='PENDING'", eventId, customer);
+        return mine(scene, customer);
+    }
+
+    /** Collect identity hints already known by the reservation account. */
+    private Map<String,Object> customerClues(String customer) {
+        var names = new LinkedHashSet<String>();
+        var depts = new LinkedHashSet<String>();
+        var accounts = d.rows("SELECT a.display_name,p.name profile_name,s.name store_name"
+            + " FROM customer_account a LEFT JOIN customer_profile p ON p.id=a.customer_profile_id"
+            + " LEFT JOIN store s ON s.id=p.original_store_id WHERE a.identity_id=?", customer);
+        for (var row : accounts) {
+            addClue(names, str(row, "displayName"));
+            addClue(names, str(row, "profileName"));
+            addClue(depts, str(row, "storeName"));
+        }
+        // A reservation keeps the name and store snapshots even before profile/phone setup.
+        for (var row : d.rows("SELECT a.customer_name,s.name store_name FROM appointment a"
+            + " LEFT JOIN store s ON s.id=a.store_id WHERE a.customer_id=? ORDER BY a.created_at DESC LIMIT 5", customer)) {
+            addClue(names, str(row, "customerName"));
+            addClue(depts, str(row, "storeName"));
+        }
+        String name = names.stream().findFirst().orElse("微信用户");
+        String dept = depts.stream().findFirst().orElse("待核对");
+        return Map.of("names", names, "depts", depts, "name", name, "dept", dept);
+    }
+
+    private static void addClue(Set<String> clues, String value) {
+        String text = value == null ? "" : value.trim();
+        if (!text.isEmpty() && !"微信用户".equals(text) && !"访客".equals(text)) clues.add(text);
+    }
+
+    private List<Map<String,Object>> autoCandidates(String eventId, Map<String,Object> clues) {
+        var names = d.strings(clues.get("names"));
+        if (names.isEmpty()) return List.of();
+        String marks = String.join(",", Collections.nCopies(names.size(), "?"));
+        var args = new ArrayList<Object>();
+        args.add(eventId); args.addAll(names); args.addAll(names); args.addAll(names);
+        var rows = d.rows("SELECT * FROM lottery_participant WHERE event_id=? AND enabled=TRUE"
+            + " AND (name IN (" + marks + ") OR alias IN (" + marks + ") OR nick IN (" + marks + "))"
+            + " ORDER BY dept,label,name", args.toArray());
+        var exact = rows.stream().filter(row -> names.contains(str(row, "name"))
+            || names.contains(str(row, "alias")) || names.contains(str(row, "nick")))
+            .collect(Collectors.toMap(row -> str(row, "id"), row -> row, (left, right) -> left, LinkedHashMap::new));
+        var depts = new HashSet<>(d.strings(clues.get("depts")));
+        if (!depts.isEmpty()) {
+            var sameDept = exact.values().stream().filter(row -> depts.contains(str(row, "dept"))).toList();
+            if (!sameDept.isEmpty()) return sameDept;
+        }
+        return new ArrayList<>(exact.values());
+    }
+
+    private void queueWalkin(String eventId, String customer, String name, String dept) {
+        String safeName = name == null || name.isBlank() ? "微信用户" : name.trim();
+        String safeDept = dept == null || dept.isBlank() ? "待核对" : dept.trim();
+        if (d.update("UPDATE lottery_walkin SET name=?,dept=?,status='PENDING' WHERE event_id=? AND customer_id=?",
+            safeName, safeDept, eventId, customer) == 0) {
+            if (d.count("SELECT COUNT(*) FROM lottery_walkin WHERE event_id=?", eventId) >= 1000)
+                throw error(409, "登记人数较多，请联系现场工作人员。");
+            d.update("INSERT INTO lottery_walkin VALUES(?,?,?,?,?,?,?)", id(), eventId, customer, safeName, safeDept, "PENDING", now());
+        }
     }
     @Transactional public Map<String,Object> register(String scene, String customer, Map<String,Object> input) {
         var event = eventByScene(scene, true);

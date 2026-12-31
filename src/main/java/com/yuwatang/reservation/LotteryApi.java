@@ -30,7 +30,10 @@ class LotteryApi {
         return lottery.find(scene, dept, q);
     }
     @PostMapping("/me/lottery/{scene}/sign") Map<String,Object> sign(HttpServletRequest request, @PathVariable String scene, @RequestBody Map<String,Object> input) {
-        return lottery.customerSign(scene, auth.customer(request), text(input, "participantId", 1, 64));
+        // The mini program now sends an empty payload. Keep accepting participantId for
+        // old clients already in the field; the new flow resolves the participant server side.
+        String participantId = input.containsKey("participantId") ? text(input, "participantId", 1, 64) : "";
+        return lottery.customerSign(scene, auth.customer(request), participantId);
     }
     @PostMapping("/me/lottery/{scene}/register") Map<String,Object> register(HttpServletRequest request, @PathVariable String scene, @RequestBody Map<String,Object> input) {
         return lottery.register(scene, auth.customer(request), input);
