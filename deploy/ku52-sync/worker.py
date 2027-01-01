@@ -342,8 +342,15 @@ class MemberQuery:
             seen.add(member)
             profile = await self.request('profile', {'id': member})
             # Never trust a masked search row or collect a different member's cards.
-            if not isinstance(profile, dict) or str(profile.get('id')) != member or str(profile.get('mobile', '')).strip() != phone:
+            if not isinstance(profile, dict) or str(profile.get('id')) != member:
                 raise SnapshotError('SOURCE_IDENTITY_MISMATCH')
+            if str(profile.get('mobile', '')).strip() != phone:
+                # The counter's search is fuzzy: an exact number also returns
+                # historical numbers ending in !. They are separate identities,
+                # not permission to merge gift cards or other people's accounts.
+                # Ignore them before reading cards/history, but keep inspecting
+                # the result set so they cannot block a later exact-phone hit.
+                continue
             summary = await self.request('summary', {'id': member})
             if not isinstance(summary, dict) or type(summary.get('store_card_count')) is not int or not 0 <= summary['store_card_count'] <= 200:
                 raise SnapshotError('SOURCE_CARDS_INCOMPLETE')
@@ -361,6 +368,10 @@ class MemberQuery:
                     orders_error = 'SOURCE_ORDERS_UNAVAILABLE'
             sources.append(dict(memberId=member, profile=profile, summary=summary, cards=cards,
                                 orders=orders, ordersError=orders_error))
+        if found and not sources:
+            # Preserve the previous verified data when all search candidates
+            # fail identity checks; this is not a confirmed empty account.
+            raise SnapshotError('SOURCE_IDENTITY_MISMATCH')
         return snapshot(phone, sources, self.config['stores'])
 
 

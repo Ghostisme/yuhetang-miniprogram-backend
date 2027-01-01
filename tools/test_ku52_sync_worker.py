@@ -278,6 +278,43 @@ class FastMemberQueryTests(unittest.IsolatedAsyncioTestCase):
             await query.collect(PHONE)
         self.assertEqual(query.request.await_count, 2)
 
+    async def test_fuzzy_marked_candidates_cannot_block_an_exact_phone_member(self):
+        for marked_first in (True, False):
+            item=source();query=W.MemberQuery({'stores':STORES})
+            matches=[{'id':'11','user_id':'1'},{'id':'10','user_id':'1'}]
+            if not marked_first:matches.reverse()
+            def reply(kind,params):
+                if kind=='find':return deepcopy(matches)
+                if kind=='profile' and params['id']=='11':return {'id':11,'mobile':PHONE+'!','money':'999.00'}
+                self.assertNotIn('11',[str(v) for v in params.values()],'No card/history reads for an unverified candidate')
+                return deepcopy(item[kind])
+            query.request=AsyncMock(side_effect=reply)
+            with self.subTest(marked_first=marked_first):
+                result=await query.collect(PHONE)
+                self.assertEqual(result['state'],'READY');self.assertEqual(result['cardCount'],2)
+                self.assertEqual(result['sourceTotalFen'],7551)
+                self.assertEqual([c['sourceKey'] for c in result['cards']],['ku52-card:11','ku52-card:12'])
+                self.assertEqual(query.request.await_count,6)
+
+    async def test_other_full_phone_search_candidates_are_never_imported(self):
+        item=source();query=W.MemberQuery({'stores':STORES})
+        query.request=AsyncMock(side_effect=[
+            [{'id':'11','user_id':'1'},{'id':'10','user_id':'1'}],
+            {'id':11,'mobile':'13900006102','money':'999.00'},
+            item['profile'],item['summary'],item['cards'],item['orders']])
+        result=await query.collect(PHONE)
+        self.assertEqual(result['sourceTotalFen'],7551)
+        self.assertEqual([(c.args[0],c.args[1]) for c in query.request.call_args_list if c.args[0] in ('cards','orders')],
+                         [('cards',{'member_id':'10','type':'10'}),('orders',{'id':'10'})])
+
+    async def test_all_nonexact_candidates_preserve_identity_error_not_empty_success(self):
+        for mobile in (PHONE+'!',PHONE+'！','139****6101','13900006102',''):
+            query=W.MemberQuery({'stores':STORES})
+            query.request=AsyncMock(side_effect=[[{'id':'11','user_id':'1'}],{'id':11,'mobile':mobile}])
+            with self.subTest(mobile=mobile),self.assertRaisesRegex(W.SnapshotError,'SOURCE_IDENTITY_MISMATCH'):
+                await query.collect(PHONE)
+            self.assertEqual(query.request.await_count,2)
+
     async def test_no_matches_returns_no_match_not_zero(self):
         query = W.MemberQuery({'stores': STORES}); query.request = AsyncMock(return_value=[])
         self.assertEqual(await query.collect(PHONE), {'state': 'NO_MATCH'})
