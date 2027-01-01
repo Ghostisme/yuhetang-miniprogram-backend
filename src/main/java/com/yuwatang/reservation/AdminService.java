@@ -69,6 +69,7 @@ class AdminService {
         if(global&&!store.isEmpty()||!global&&store.isEmpty())throw error(400,"总部角色不绑定门店；门店角色必须绑定门店。");
         if(uid.equals(a.id())&&(!bool(in,"enabled")||!roles.contains("hq")))throw error(400,"请保留自己的有效总部权限，由其他总部管理员协助调整。");String name=text(in,"displayName",1,60),username=text(in,"username",3,40),password=text(in,"password",0,100);if(!username.matches("[A-Za-z0-9_.-]+"))throw error(400,"账号仅允许字母、数字、点、横线、下划线。");if(!password.isEmpty()&&password.length()<10)throw error(400,"密码至少10位。");
         if(existing==null){if(password.isBlank())throw error(400,"新账号需要初始密码。");uid=id();d.update("INSERT INTO app_user VALUES(?,?,?,?,?,?,?,?)",uid,username,name,auth.passwords.encode(password),store.isEmpty()?null:store,bool(in,"enabled"),0,now());}else{d.update("UPDATE app_user SET username=?,display_name=?,store_id=?,enabled=?,token_version=token_version+1 WHERE id=?",username,name,store.isEmpty()?null:store,bool(in,"enabled"),uid);if(!password.isEmpty())d.update("UPDATE app_user SET password_hash=? WHERE id=?",auth.passwords.encode(password),uid);}
+        if(existing!=null&&!store.equals(str(existing,"storeId")))d.update("DELETE FROM chat_transfer_grant WHERE user_id=?",uid);
         d.update("DELETE FROM user_role WHERE user_id=?",uid);for(String r:roles)d.update("INSERT INTO user_role VALUES(?,?)",uid,r);d.audit(a,store,"user.save",uid,"账号与角色变更；旧登录失效");
     }
     @Transactional public void saveRole(Admin a,Map<String,Object> in){

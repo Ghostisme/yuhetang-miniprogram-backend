@@ -9,8 +9,8 @@ import static com.yuwatang.reservation.Data.*;
 @RestController
 class ChatApi {
     private static final org.slf4j.Logger log=org.slf4j.LoggerFactory.getLogger(ChatApi.class);
-    final ChatService chat;final AuthService auth;final WechatMessageCodec codec;final ChatAttachments attachments;
-    ChatApi(ChatService c,AuthService a,WechatMessageCodec w,ChatAttachments attachments){chat=c;auth=a;codec=w;this.attachments=attachments;}
+    final ChatService chat;final AuthService auth;final WechatMessageCodec codec;final ChatAttachments attachments;final ChatTransfers transfers;
+    ChatApi(ChatService c,AuthService a,WechatMessageCodec w,ChatAttachments attachments,ChatTransfers transfers){chat=c;auth=a;codec=w;this.attachments=attachments;this.transfers=transfers;}
     @GetMapping(value="/api/wechat/customer-service",produces="text/plain")String verify(@RequestParam String signature,@RequestParam String timestamp,@RequestParam String nonce,@RequestParam String echostr){codec.verify(signature,timestamp,nonce,null);if(echostr.length()>1000)throw error(400,"校验内容过长。");return echostr;}
     @PostMapping(value="/api/wechat/customer-service",produces="text/plain")String receive(@RequestBody String body,@RequestParam(required=false)String signature,@RequestParam(required=false)String msg_signature,@RequestParam String timestamp,@RequestParam String nonce){
         String type="unverified",event="unverified";
@@ -37,8 +37,13 @@ class ChatApi {
     @GetMapping("/api/admin/chat-routing")@Permit("chat:routing-config")Map<String,Object> routingConfig(HttpServletRequest r){return chat.routingConfig(auth.admin(r));}
     @PutMapping("/api/admin/chat-routing")@Permit("chat:routing-config")Map<String,Object> saveRoutingConfig(HttpServletRequest r,@RequestBody Map<String,Object> in){return chat.saveRoutingConfig(auth.admin(r),str(in,"storeId"));}
     @PostMapping("/api/admin/chat-routing/apply")@Permit("chat:routing-config")Map<String,Object> applyRoutingConfig(HttpServletRequest r){return chat.applyDefaultStore(auth.admin(r));}
+    @GetMapping("/api/admin/chat-routing/operators")@Permit("chat:routing-config")Map<String,Object> operators(HttpServletRequest r,@RequestParam(defaultValue="")String storeId,@RequestParam(defaultValue="")String q,@RequestParam(defaultValue="1")int page){return transfers.operators(auth.admin(r),storeId,q,page);}
+    @PutMapping("/api/admin/chat-routing/operators/{id}")@Permit("chat:routing-config")Map<String,Object> grant(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){return transfers.grant(auth.admin(r),id,in);}
+    @GetMapping("/api/admin/chat-transfers")@Permit("chat:read")Map<String,Object> transfers(HttpServletRequest r,@RequestParam(defaultValue="")String storeId,@RequestParam(defaultValue="1")int page){return transfers.history(auth.admin(r),storeId,page);}
+    @GetMapping("/api/admin/chats/{id}/transfer-targets")@Permit("chat:transfer")List<Map<String,Object>> transferTargets(HttpServletRequest r,@PathVariable String id){return transfers.targets(auth.admin(r),id);}
+    @PostMapping("/api/admin/chats/{id}/transfer")@Permit("chat:transfer")Map<String,Object> transfer(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object> in){return transfers.transfer(auth.admin(r),id,in);}
     @GetMapping("/api/admin/chats/unread")@Permit("chat:read")Map<String,Object> unread(HttpServletRequest r){return chat.unread(auth.admin(r));}
-    @GetMapping("/api/admin/chats/{id}/messages")@Permit("chat:read")Map<String,Object> messages(HttpServletRequest r,@PathVariable String id,@RequestParam(defaultValue="0")long after,@RequestParam(defaultValue="0")long before){var a=auth.admin(r);var c=chat.scoped(a,id);return Map.of("conversation",chat.adminConversation(a,c),"items",chat.messages(id,after,before));}
+    @GetMapping("/api/admin/chats/{id}/messages")@Permit("chat:read")Map<String,Object> messages(HttpServletRequest r,@PathVariable String id,@RequestParam(defaultValue="0")long after,@RequestParam(defaultValue="0")long before){return chat.adminThread(auth.admin(r),id,after,before);}
     @PostMapping("/api/admin/chats/{id}/accept")@Permit("chat:reply")Map<String,Object> accept(HttpServletRequest r,@PathVariable String id){return chat.accept(auth.admin(r),id);}
     @PostMapping("/api/admin/chats/{id}/end")@Permit("chat:reply")Map<String,Object> end(HttpServletRequest r,@PathVariable String id){return chat.end(auth.admin(r),id);}
     @PostMapping("/api/admin/chats/{id}/release")@Permit("chat:read")Map<String,Object> release(HttpServletRequest r,@PathVariable String id){return chat.release(auth.admin(r),id);}

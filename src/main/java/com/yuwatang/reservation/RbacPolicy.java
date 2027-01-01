@@ -25,6 +25,7 @@ final class RbacPolicy {
         Map.entry("content:publish",List.of("content:read")),
         Map.entry("assets:write",List.of("assets:read")),
         Map.entry("chat:reply",List.of("chat:read")),
+        Map.entry("chat:transfer",List.of("chat:read","chat:reply")),
         Map.entry("chat:route",List.of("chat:read")),
         Map.entry("appointments:write",List.of("appointments:read")),
         Map.entry("appointments:review",List.of("appointments:read")),
