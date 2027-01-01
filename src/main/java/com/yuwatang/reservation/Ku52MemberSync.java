@@ -223,9 +223,12 @@ class Ku52MemberSync {
             if(!str(profile,"phone").equals(text(in,"phone",1,32)))throw error(409,"采集手机号与已验证客户不一致。");
             String at=observed(in);var cards=rows(in,"cards",200);var orders=rows(in,"orders",5000);
             if(in.containsKey("ordersComplete")&&!(in.get("ordersComplete") instanceof Boolean))throw error(400,"消费记录完整标记不正确。");
+            if(in.containsKey("ordersPartial")&&!(in.get("ordersPartial") instanceof Boolean))throw error(400,"消费记录部分成功标记不正确。");
             boolean ordersComplete=!in.containsKey("ordersComplete")||bool(in,"ordersComplete");
+            boolean ordersPartial=bool(in,"ordersPartial");
             String historyError=ordersComplete?"":diagnostic(in,"historyError","SOURCE_ORDER_INVALID");
-            if((!ordersComplete&&(!orders.isEmpty()||bool(in,"historyComplete")))||(ordersComplete&&!str(in,"historyError").isBlank()))throw error(400,"消费记录与分流状态不一致。");
+            boolean hasOrders=!orders.isEmpty();
+            if((!ordersComplete&&(bool(in,"historyComplete")||hasOrders!=ordersPartial))||(ordersComplete&&(ordersPartial||!str(in,"historyError").isBlank())))throw error(400,"消费记录与分流状态不一致。");
             if(!bool(in,"cardsComplete")||integer(in,"cardCount",-1)!=cards.size())throw error(400,"卡数量未核对完整，保留上次余额。");
             long total=amount(in,"sourceTotalFen"),sum=0;var seen=new HashSet<String>();var references=new HashSet<List<String>>();
             for(var card:cards){
@@ -257,9 +260,10 @@ class Ku52MemberSync {
             }
             // Missing source orders do not imply deletion. Retain previous pages and immutable local ledgers.
             d.update("UPDATE ku52_sync_job SET state='READY',next_due=?,lease_until=0,lease_token='',last_success=?,last_error='',source_total_fen=?,history_complete=? WHERE customer_profile_id=?",nextDaily(Instant.now()).toEpochMilli(),at,total,bool(in,"historyComplete"),customer);
-            // Failed history batches contain no rows; retain their previous timestamp
-            // and every previous record while independently committing verified cards.
-            d.update("INSERT INTO ku52_sync_diagnostics(customer_profile_id,history_last_success,history_error) VALUES(?,?,?) ON DUPLICATE KEY UPDATE history_last_success=CASE WHEN ?='' THEN ? ELSE history_last_success END,history_error=?",customer,ordersComplete?at:"",historyError,historyError,at,historyError);
+            // Partial history rows pass the same ownership/amount/time validation
+            // above. Keep the warning and prior rows, but record successful reads.
+            boolean historyUpdated=ordersComplete||ordersPartial;
+            d.update("INSERT INTO ku52_sync_diagnostics(customer_profile_id,history_last_success,history_error) VALUES(?,?,?) ON DUPLICATE KEY UPDATE history_last_success=CASE WHEN ? THEN ? ELSE history_last_success END,history_error=?",customer,historyUpdated?at:"",historyError,historyUpdated,at,historyError);
             if(promoteMembershipLocked(customer))MemberMatching.refreshAfterImport(d,Set.of(str(profile,"phone")));
             return Map.of("state","READY","cards",cards.size(),"orders",orders.size());
         });

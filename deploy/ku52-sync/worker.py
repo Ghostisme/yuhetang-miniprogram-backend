@@ -143,6 +143,50 @@ def order_snapshot(sources, stores):
     return list(orders.values())
 
 
+def partial_order_snapshot(sources, stores):
+    """Publish only individually verified rows; quarantine conflicting receipts.
+
+    An old broken receipt must not hide unrelated, verifiable consumption. This
+    mode is explicit so older collectors retain their all-or-nothing contract.
+    """
+    orders, references, blocked, blocked_refs = {}, {}, set(), set()
+    warning = ''
+    for source in sources:
+        warning = warning or source.get('ordersError', '') or source.get('historyError', '')
+        recent = source.get('orders')
+        if not isinstance(recent, list):
+            warning = warning or 'SOURCE_ORDERS_INCOMPLETE'
+            recent = []
+        history = source.get('historyOrders', [])
+        if not isinstance(history, list):
+            warning = warning or 'SOURCE_ORDERS_INCOMPLETE'
+            history = []
+        for row in recent + history:
+            try:
+                item = order_snapshot([{'orders': [row]}], stores)[0]
+            except Exception as exc:
+                warning = warning or (error_code(exc) if isinstance(exc, SnapshotError) else 'SOURCE_ORDER_INVALID')
+                continue
+            key = item['sourceKey']
+            reference = item['storeId'], item['referenceNo']
+            other = references.get(reference, key)
+            if key in blocked or reference in blocked_refs:
+                continue
+            if (key in orders and orders[key] != item) or other != key:
+                warning = warning or 'SOURCE_ORDER_CONFLICT'
+                for conflict in (key, other):
+                    previous = orders.pop(conflict, None)
+                    blocked.add(conflict)
+                    if previous:
+                        blocked_refs.add((previous['storeId'], previous['referenceNo']))
+                blocked_refs.add(reference)
+                continue
+            orders[key], references[reference] = item, key
+    if len(orders) > 5000:
+        return [], 'SOURCE_COLLECTION_LIMIT'
+    return list(orders.values()), warning
+
+
 def snapshot(phone, sources, stores):
     cards = {}
     if not sources:
@@ -182,17 +226,21 @@ def snapshot(phone, sources, stores):
         raise SnapshotError('SOURCE_COLLECTION_LIMIT')
     history_error = ''
     try:
-        orders = order_snapshot(sources, stores)
+        if any(source.get('historyAttempted') for source in sources):
+            orders, history_error = partial_order_snapshot(sources, stores)
+        else:
+            orders = order_snapshot(sources, stores)
     except SnapshotError as exc:
         orders, history_error = [], error_code(exc)
     except (KeyError, TypeError, ValueError, AttributeError):
         orders, history_error = [], 'SOURCE_ORDER_INVALID'
-    # The visible counter screen currently returns recent orders. Do not claim
-    # complete lifetime history; older synchronized records are retained by Java.
+    # Bounded source screens are not proof of complete lifetime history. Java
+    # retains previous pages even when one source card/receipt cannot be read.
     return dict(state='READY', phone=phone, observedAt=datetime.now(CN).isoformat(),
                 cards=list(cards.values()), orders=orders, cardCount=len(cards),
                 cardsComplete=True, sourceTotalFen=sum(card['balanceFen'] for card in cards.values()),
-                historyComplete=False, ordersComplete=not history_error, historyError=history_error)
+                historyComplete=False, ordersComplete=not history_error,
+                ordersPartial=bool(history_error and orders), historyError=history_error)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -235,6 +283,9 @@ class MemberQuery:
         'summary': ('/app.php/member-api/member/sum', {'id'}),
         'cards': ('/app.php/member-api/card', {'member_id', 'type'}),
         'orders': ('/app.php/member-api/member/order', {'id'}),
+        'history': ('/app.php/report/member-card', {'mobile', 'card_number', 'type', 'start_time', 'end_time',
+                                                 'page', 'limit', 'user_ids', 'traceTenant'}),
+        'orderDetail': ('/app.php/report/order/detail', {'order_id', 'user_id', 'traceTenant'}),
     }
 
     def __init__(self, config):
@@ -285,6 +336,9 @@ class MemberQuery:
         path = self.PATHS[kind][0]
         if kind == 'cards' and str(params['type']) != '10':
             raise SnapshotError('SOURCE_CARD_TYPE_NOT_ALLOWED')
+        if kind == 'history' and (str(params['type']) != '30' or str(params['page']) != '1'
+                                  or str(params['limit']) != '20'):
+            raise SnapshotError('SOURCE_ENDPOINT_NOT_ALLOWED')
         # Sequential, lightly paced requests: do not trade speed for a source burst.
         await asyncio.sleep(max(0, self.last_request + 0.2 - monotonic()))
         self.last_request = monotonic()
@@ -317,12 +371,142 @@ class MemberQuery:
                     raise NeedsLogin('SOURCE_LOGIN_REQUIRED')
                 if kind == 'find' and payload.get('status') is False and payload.get('data') == '无对应会员':
                     return []
+                # A known data defect in an old receipt, not an access challenge.
+                # Isolate this exact report error only. All access/login/limit
+                # failures still stop the collector and preserve previous data.
+                if kind == 'history' and payload.get('status') is False and payload.get('code') == r'Undefined property: AppBundle\Entity\Order::number' and payload.get('data') == payload['code']:
+                    raise SnapshotError('SOURCE_ORDER_INVALID')
                 raise AccessStopped('SOURCE_QUERY_REJECTED')
             if payload.get('api', path.removeprefix('/app.php')) != path.removeprefix('/app.php'):
                 raise SnapshotError('SOURCE_RESPONSE_ENDPOINT_MISMATCH')
             return payload.get('data')
         finally:
             await response.dispose()
+
+    async def historical_orders(self, phone, member, shop, cards, recent):
+        """Normal member-consumption report, scoped to verified member AND card.
+
+        Read at most 20 cards / 20 ledger rows per card / 40 order details per
+        member. Truncation is explicit; dates are a fixed source-history range,
+        never customer filters. No exports, financial writes or source DB access.
+        """
+        groups, warning = {}, ''
+        deadline = monotonic() + 180
+        if not cards:
+            return [], ''
+        stores = self.config['stores']
+        source_ids = sorted(int(key) for key in stores if re.fullmatch(r'[0-9]{1,10}', key))
+        if not source_ids or int(shop) not in source_ids:
+            raise SnapshotError('SOURCE_STORE_UNMAPPED')
+        numbers = list(dict.fromkeys(str(card['number']).strip() for card in cards))
+        if len(numbers) > 20:
+            warning = 'SOURCE_COLLECTION_LIMIT'
+        recent_ids = {str(row.get('order_id')) for row in recent if isinstance(row, dict)} if isinstance(recent, list) else set()
+        for number in numbers[:20]:
+            if monotonic() >= deadline:
+                warning = warning or 'SOURCE_TIMEOUT'
+                break
+            try:
+                report = await self.request('history', dict(mobile=phone, card_number=number, type='30',
+                    start_time='2000-01-01 00:00:00', end_time=datetime.now(CN).strftime('%Y-%m-%d 23:59:59'),
+                    page='1', limit='20', user_ids=json.dumps(source_ids), traceTenant=shop))
+                if not isinstance(report, dict) or not isinstance(report.get('data'), list) or not isinstance(report.get('page'), dict):
+                    raise SnapshotError('SOURCE_RESPONSE_INVALID')
+                rows, page = report['data'], report['page']
+                count = page.get('itemCount')
+                if type(count) is not int or count < len(rows) or len(rows) > 20:
+                    raise SnapshotError('SOURCE_ORDERS_INCOMPLETE')
+                if count > len(rows):
+                    warning = warning or 'SOURCE_COLLECTION_LIMIT'
+                # Multiple debits on one owned card/order need their combined
+                # actual debit, not the whole ticket (which may include others).
+                card_groups, seen_rows = {}, set()
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise SnapshotError('SOURCE_ORDER_INVALID')
+                    if str(row.get('member_id')) != member or str(row.get('card_number', '')).strip() != number:
+                        continue  # Source filters may be fuzzy; never use masked phone as proof.
+                    if str(row.get('type')) != '30':
+                        raise SnapshotError('SOURCE_ORDER_INVALID')
+                    oid, ref, user = str(row.get('order_id', '')), str(row.get('order_number', '')).strip(), str(row.get('user_id', ''))
+                    if not re.fullmatch(r'[0-9]{1,80}', oid) or not ref or len(ref) > 100:
+                        raise SnapshotError('SOURCE_ORDER_INVALID')
+                    scope = store_id(row.get('user_name'), stores, user)
+                    debit = money(-Decimal(str(row['money'])))
+                    if debit <= 0 or money(row['before_money']) - debit != money(row['after_money']):
+                        raise SnapshotError('SOURCE_ORDER_AMOUNT_INVALID')
+                    if oid in recent_ids:
+                        continue
+                    fingerprint = (oid, user, str(row['before_money']), str(row['after_money']), str(row.get('updated_at')))
+                    if fingerprint in seen_rows:
+                        raise SnapshotError('SOURCE_ORDER_CONFLICT')
+                    seen_rows.add(fingerprint)
+                    key = (oid, user)
+                    group = card_groups.setdefault(key, dict(reference=ref, scope=scope, amount=0))
+                    if group['reference'] != ref or group['scope'] != scope:
+                        raise SnapshotError('SOURCE_ORDER_CONFLICT')
+                    group['amount'] += debit
+                for key, group in card_groups.items():
+                    old = groups.get(key)
+                    if old and (old['reference'] != group['reference'] or old['scope'] != group['scope']):
+                        raise SnapshotError('SOURCE_ORDER_CONFLICT')
+                for key, group in card_groups.items():
+                    if key in groups:
+                        groups[key]['amount'] += group['amount']
+                    else:
+                        groups[key] = group
+            except (NeedsLogin, AccessStopped):
+                raise
+            except Exception as exc:
+                warning = warning or (error_code(exc) if isinstance(exc, SnapshotError) else 'SOURCE_ORDER_INVALID')
+        orders = []
+        if len(groups) > 40:
+            warning = warning or 'SOURCE_COLLECTION_LIMIT'
+        for (oid, user), group in list(groups.items())[:40]:
+            if monotonic() >= deadline:
+                warning = warning or 'SOURCE_TIMEOUT'
+                break
+            try:
+                detail = await self.request('orderDetail', {'order_id': oid, 'user_id': user, 'traceTenant': shop})
+                if not isinstance(detail, dict) or str(detail.get('order_id')) != oid or str(detail.get('order_number', '')).strip() != group['reference']:
+                    raise SnapshotError('SOURCE_ORDER_CONFLICT')
+                if type(detail.get('status')) is not int or detail['status'] != 10:
+                    raise SnapshotError('SOURCE_ORDER_STATUS_UNKNOWN')
+                if group['amount'] > money(detail.get('total_fee')):
+                    raise SnapshotError('SOURCE_ORDER_AMOUNT_INVALID')
+                # Cross-check the whole ticket's payment breakdown. If a second
+                # owned card/page was unavailable, never publish a smaller sum
+                # as though it were the verified payment for that receipt.
+                payments = detail.get('payment_list')
+                if not isinstance(payments, list):
+                    raise SnapshotError('SOURCE_ORDER_AMOUNT_INVALID')
+                paid = 0
+                for payment in payments:
+                    title = str(payment.get('title_str') or '').strip()
+                    card_match = re.search(r'会员卡\s*([^\s]+)$', title)
+                    if card_match and card_match[1] in numbers:
+                        paid += money(payment['money'])
+                if paid != group['amount']:
+                    raise SnapshotError('SOURCE_ORDER_AMOUNT_INVALID')
+                projects = detail.get('consume_list')
+                if not isinstance(projects, list) or not projects:
+                    raise SnapshotError('SOURCE_PROJECT_MISSING')
+                names = []
+                for item in projects:
+                    name = str(item.get('project_str') or '').strip()
+                    match = re.fullmatch(r'\[[0-9]+\]\[(.+)\]', name)
+                    if not match:
+                        raise SnapshotError('SOURCE_PROJECT_MISSING')
+                    names.append({'project_name': match[1]})
+                order = dict(order_id=oid, order_number=group['reference'], user_id=user, finish_at=detail.get('finish_at'),
+                             total_fee=str(Decimal(group['amount']) / 100), status_str='正常', consume_list=names)
+                order_snapshot([{'orders': [order]}], stores)
+                orders.append(order)
+            except (NeedsLogin, AccessStopped):
+                raise
+            except Exception as exc:
+                warning = warning or (error_code(exc) if isinstance(exc, SnapshotError) else 'SOURCE_ORDER_INVALID')
+        return orders, warning
 
     async def collect(self, phone):
         if not re.fullmatch(r'\+?[0-9]{5,20}', phone):
@@ -366,8 +550,21 @@ class MemberQuery:
                 orders_error = error_code(exc)
                 if orders_error == 'UNEXPECTED_ERROR':
                     orders_error = 'SOURCE_ORDERS_UNAVAILABLE'
-            sources.append(dict(memberId=member, profile=profile, summary=summary, cards=cards,
-                                orders=orders, ordersError=orders_error))
+            source = dict(memberId=member, profile=profile, summary=summary, cards=cards,
+                          orders=orders, ordersError=orders_error)
+            # Verify full card identity/count/amounts before reading historical
+            # card numbers. Failed history never authorizes a partial card list.
+            snapshot(phone, [source], self.config['stores'])
+            try:
+                history, history_error = await self.historical_orders(phone, member, shop, cards, orders)
+            except (NeedsLogin, AccessStopped):
+                raise
+            except Exception as exc:
+                history, history_error = [], error_code(exc)
+                if history_error == 'UNEXPECTED_ERROR':
+                    history_error = 'SOURCE_ORDERS_UNAVAILABLE'
+            source.update(historyAttempted=True, historyOrders=history, historyError=history_error)
+            sources.append(source)
         if found and not sources:
             # Preserve the previous verified data when all search candidates
             # fail identity checks; this is not a confirmed empty account.

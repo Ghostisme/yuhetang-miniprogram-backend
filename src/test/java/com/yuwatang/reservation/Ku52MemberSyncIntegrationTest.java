@@ -95,6 +95,48 @@ class Ku52MemberSyncIntegrationTest {
         assertThrows(Exception.class,()->sync.complete(current));
         assertEquals(0,d.count("SELECT COUNT(*) FROM ku52_member_card"));
     }
+    @Test void verifiedPartialHistoryIsVisibleIdempotentAndNeverReplaysBalanceDebits(){
+        sync.complete(snapshot(job()));
+        d.update("UPDATE ku52_sync_diagnostics SET history_last_success='2020-01-01T00:00:00+08:00' WHERE customer_profile_id=?",customer);
+        due();var current=snapshot(job());
+        current.put("ordersComplete",false);current.put("ordersPartial",true);current.put("historyError","SOURCE_ORDER_INVALID");
+        var row=list(current,"orders").get(0);row.put("sourceKey","history-order");row.put("referenceNo","history-001");
+        row.put("businessAt","2019-07-08T16:53:18+08:00");row.put("paidFen",75200);
+        sync.complete(current);
+        assertEquals(2,consumption.own(identity,"","","",1).get("total"));
+        var historical=consumption.own(identity,"yuyao","2019-01-01","2019-12-31",1);
+        assertEquals(1,historical.get("total"));assertEquals(75200L,((Number)list(historical,"items").get(0).get("paidFen")).longValue());
+        var state=sync.status(customer);assertEquals("READY",state.get("state"));assertEquals("ERROR",state.get("historyState"));
+        assertEquals("SOURCE_ORDER_INVALID",state.get("historyError"));assertEquals(current.get("observedAt"),state.get("historyLastSuccess"));
+        assertEquals(false,state.get("historyComplete"));
+        due();var repeated=snapshot(job());repeated.put("orders",current.get("orders"));
+        repeated.put("ordersComplete",false);repeated.put("ordersPartial",true);repeated.put("historyError","SOURCE_ORDER_INVALID");
+        sync.complete(repeated);assertEquals(2,d.count("SELECT COUNT(*) FROM ku52_consumption_record"));
+        assertEquals(755100L,((Number)wallets.own(identity).get("totalFen")).longValue());
+        assertEquals(0,d.count("SELECT COUNT(*) FROM member_wallet_entry"));
+    }
+    @Test void partialHistoryFlagsAndEveryPartialRowAreStillValidatedTransactionally(){
+        var j=job();
+        for(Object partial:List.of("true",1,false)){
+            var current=snapshot(j);current.put("ordersComplete",false);current.put("ordersPartial",partial);
+            assertThrows(Exception.class,()->sync.complete(current));
+        }
+        var complete=snapshot(j);complete.put("ordersPartial",true);assertThrows(Exception.class,()->sync.complete(complete));
+        var empty=snapshot(j);empty.put("ordersComplete",false);empty.put("ordersPartial",true);empty.put("orders",List.of());
+        assertThrows(Exception.class,()->sync.complete(empty));
+        for(String field:List.of("status","paidFen","businessAt","projectName")){
+            var current=snapshot(j);current.put("ordersComplete",false);current.put("ordersPartial",true);
+            list(current,"orders").get(0).put(field,switch(field){case "status"->"改单";case "paidFen"->-1;case "businessAt"->"invalid";default->"";});
+            assertThrows(Exception.class,()->sync.complete(current));
+            assertEquals(0,d.count("SELECT COUNT(*) FROM ku52_member_card"));assertEquals(0,d.count("SELECT COUNT(*) FROM ku52_consumption_record"));
+        }
+        sync.complete(snapshot(j));String other=id();
+        d.update("INSERT INTO customer_profile VALUES(?,?,?,?,?,?,?,?,?)",other,"13900007002","另一个客户",true,"","shanghai","","",now());
+        d.update("UPDATE ku52_consumption_record SET customer_profile_id=?",other);
+        due();var conflict=snapshot(job());conflict.put("ordersComplete",false);conflict.put("ordersPartial",true);
+        assertThrows(Exception.class,()->sync.complete(conflict));
+        assertEquals(other,str(d.one("SELECT customer_profile_id FROM ku52_consumption_record"),"customerProfileId"));
+    }
     @Test void failureCodesAreUsefulButArbitrarySensitiveMessagesAreNotStored(){
         var j=job();j.put("state","ERROR");j.put("errorCode","SOURCE_TOTAL_MISMATCH");sync.complete(j);
         assertEquals("SOURCE_TOTAL_MISMATCH",sync.status(customer).get("lastError"));

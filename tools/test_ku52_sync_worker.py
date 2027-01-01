@@ -228,6 +228,13 @@ class SnapshotTests(unittest.TestCase):
 
 
 class FastMemberQueryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # These tests isolate the existing identity/card/recent-order contract.
+        # Historical report reads are covered independently below.
+        history = patch.object(W.MemberQuery, 'historical_orders', new=AsyncMock(return_value=([], '')))
+        self.history = history.start()
+        self.addCleanup(history.stop)
+
     async def test_unavailable_orders_only_defers_history_but_access_limits_still_stop(self):
         item=source()
         for exception,expected in [(W.SnapshotError('SOURCE_HTTP_ERROR'),'SOURCE_HTTP_ERROR'),
@@ -417,6 +424,183 @@ class FastMemberQueryTests(unittest.IsolatedAsyncioTestCase):
             loaded = runtime.request.new_context.call_args.kwargs['storage_state']
             self.assertEqual(loaded['cookies'], cookies[:1]);self.assertEqual(loaded['origins'], [])
         context.dispose.assert_awaited_once();runtime.stop.assert_awaited_once()
+
+
+def history_row(card='CARD-A', oid='21', amount='8.50', **changes):
+    row = dict(member_id=10, card_number=card, type=30, order_id=oid, order_number='HIST-'+oid,
+               user_id=1, user_name='测试甲店', money='-'+amount, before_money='20.00',
+               after_money=str(W.Decimal('20.00')-W.Decimal(amount)), updated_at=1494243742)
+    return {**row, **changes}
+
+
+def history_detail(oid='21', amount='8.50', **changes):
+    return {**dict(order_id=oid, order_number='HIST-'+oid, status=10, total_fee=amount,
+                   finish_at='2017-05-08 19:42:22', consume_list=[{'project_str':'[123][测试历史养护]'}],
+                   payment_list=[{'title_str':'(测试 139****6101)会员卡CARD-A', 'money':amount}]), **changes}
+
+
+def report(rows, count=None):
+    return {'page':{'itemCount':len(rows) if count is None else count}, 'data':rows}
+
+
+class HistoricalOrdersTests(unittest.IsolatedAsyncioTestCase):
+    def query(self, reports, details=None):
+        query = W.MemberQuery({'stores':STORES})
+        async def reply(kind, params):
+            if kind == 'history':
+                value = reports.get(params['card_number'], report([]))
+            elif kind == 'orderDetail':
+                value = (details or {}).get(params['order_id'], history_detail(params['order_id']))
+            else:
+                self.fail('Unexpected source endpoint: '+kind)
+            if isinstance(value, Exception):
+                raise value
+            return deepcopy(value)
+        query.request = AsyncMock(side_effect=reply)
+        return query
+
+    async def collect(self, query):
+        return await query.historical_orders(PHONE, '10', '1', source()['cards'], [])
+
+    async def test_real_report_and_detail_produce_own_payment_and_actual_consuming_store(self):
+        query = self.query({'CARD-A':report([history_row()])})
+        orders, warning = await self.collect(query)
+        self.assertEqual(warning, '')
+        data = source();data.update(orders=[],historyOrders=orders,historyAttempted=True)
+        result = W.snapshot(PHONE,[data],STORES)
+        self.assertEqual(result['orders'][0]['paidFen'],850)
+        self.assertEqual(result['orders'][0]['projectName'],'测试历史养护')
+        self.assertEqual(result['orders'][0]['storeId'],'a')
+        self.assertTrue(result['orders'][0]['businessAt'].startswith('2017-05-08'))
+        self.assertFalse(result['historyComplete'])
+        calls=query.request.call_args_list
+        self.assertEqual([c.args[0] for c in calls],['history','history','orderDetail'])
+        self.assertEqual(calls[0].args[1]['type'],'30')
+        self.assertEqual(calls[0].args[1]['card_number'],'CARD-A')
+        self.assertEqual(calls[0].args[1]['mobile'],PHONE)
+        self.assertEqual(json.loads(calls[0].args[1]['user_ids']),[1,2])
+        self.assertEqual(calls[2].args[1],{'order_id':'21','user_id':'1','traceTenant':'1'})
+
+    async def test_broken_card_is_isolated_but_auth_and_access_stop_entire_collection(self):
+        query=self.query({'CARD-A':report([history_row()]),'CARD-B':W.SnapshotError('SOURCE_ORDER_INVALID')})
+        orders,warning=await self.collect(query)
+        self.assertEqual(len(orders),1);self.assertEqual(warning,'SOURCE_ORDER_INVALID')
+        data=source();data.update(orders=[],historyOrders=orders,historyAttempted=True,historyError=warning)
+        result=W.snapshot(PHONE,[data],STORES)
+        self.assertTrue(result['ordersPartial']);self.assertFalse(result['ordersComplete'])
+        self.assertEqual(result['sourceTotalFen'],7551)
+        for exc in (W.NeedsLogin(),W.AccessStopped()):
+            for endpoint in ('history','orderDetail'):
+                query=self.query({'CARD-A':exc if endpoint=='history' else report([history_row()])}, {'21':exc})
+                with self.subTest(error=type(exc).__name__,endpoint=endpoint),self.assertRaises(type(exc)):
+                    await self.collect(query)
+
+    async def test_fuzzy_member_and_card_rows_never_authorize_detail_reads(self):
+        query=self.query({'CARD-A':report([history_row(member_id=11,money='invalid'),history_row(card='OTHER',money='invalid')])})
+        orders,warning=await self.collect(query)
+        self.assertEqual((orders,warning),([],''))
+        self.assertEqual([c.args[0] for c in query.request.call_args_list],['history','history'])
+
+    async def test_mixed_ticket_uses_own_card_debit_not_whole_ticket_total(self):
+        detail=history_detail(total_fee='20.00')
+        detail['payment_list'].append({'title_str':'另一人的会员卡OTHER','money':'11.50'})
+        query=self.query({'CARD-A':report([history_row()])},{'21':detail})
+        orders,warning=await self.collect(query)
+        self.assertEqual(warning,'');self.assertEqual(W.money(orders[0]['total_fee']),850)
+
+    async def test_two_owned_cards_on_same_ticket_are_combined_once_and_cross_checked(self):
+        detail=history_detail(total_fee='13.50')
+        detail['payment_list'].append({'title_str':'会员卡CARD-B','money':'5.00'})
+        reports={'CARD-A':report([history_row()]),'CARD-B':report([history_row('CARD-B',amount='5.00')])}
+        query=self.query(reports,{'21':detail})
+        orders,warning=await self.collect(query)
+        self.assertEqual(warning,'');self.assertEqual(len(orders),1)
+        self.assertEqual(W.money(orders[0]['total_fee']),1350)
+        reports['CARD-B']=W.SnapshotError('SOURCE_HTTP_ERROR')
+        orders,warning=await self.collect(self.query(reports,{'21':detail}))
+        self.assertEqual(orders,[]);self.assertEqual(warning,'SOURCE_HTTP_ERROR')
+
+    async def test_invalid_order_does_not_hide_independent_verified_order(self):
+        cases=[({'status':20},'SOURCE_ORDER_STATUS_UNKNOWN'),
+               ({'order_number':'WRONG'},'SOURCE_ORDER_CONFLICT'),
+               ({'consume_list':[{'project_str':'unverified'}]},'SOURCE_PROJECT_MISSING'),
+               ({'total_fee':'8.00'},'SOURCE_ORDER_AMOUNT_INVALID'),
+               ({'payment_list':[]},'SOURCE_ORDER_AMOUNT_INVALID')]
+        for changes,code in cases:
+            query=self.query({'CARD-A':report([history_row(),history_row(oid='22')])},
+                             {'21':history_detail(**changes),'22':history_detail('22')})
+            orders,warning=await self.collect(query)
+            with self.subTest(changes=changes):
+                self.assertEqual([r['order_id'] for r in orders],['22'])
+                self.assertEqual(warning,code)
+
+    async def test_reconciliation_duplicate_and_truncation_never_claim_complete_history(self):
+        for rows in ([history_row(after_money='0.00')],[history_row(),history_row()]):
+            query=self.query({'CARD-A':report(rows)})
+            orders,warning=await self.collect(query)
+            self.assertEqual(orders,[]);self.assertTrue(warning)
+        query=self.query({'CARD-A':report([history_row()],count=21)})
+        orders,warning=await self.collect(query)
+        self.assertEqual(len(orders),1);self.assertEqual(warning,'SOURCE_COLLECTION_LIMIT')
+        self.assertTrue(all(c.args[1]['page']=='1' for c in query.request.call_args_list if c.args[0]=='history'))
+
+    async def test_recent_orders_are_not_duplicated_and_collection_has_time_budget(self):
+        query=self.query({'CARD-A':report([history_row()])})
+        orders,warning=await query.historical_orders(PHONE,'10','1',source()['cards'],[{'order_id':'21'}])
+        self.assertEqual((orders,warning),([],''));self.assertEqual(query.request.await_count,2)
+        query=self.query({})
+        with patch.object(W,'monotonic',side_effect=[0,181]):
+            orders,warning=await self.collect(query)
+        self.assertEqual((orders,warning),([],'SOURCE_TIMEOUT'));query.request.assert_not_awaited()
+
+    async def test_only_known_old_report_defect_is_isolated_at_request_boundary(self):
+        code=r'Undefined property: AppBundle\Entity\Order::number'
+        for kind,params,body,expected in [
+            ('history',dict(mobile=PHONE,card_number='CARD-A',type='30',start_time='2000-01-01 00:00:00',
+                            end_time='2027-01-01 23:59:59',page='1',limit='20',user_ids='[1,2]',traceTenant='1'),
+             {'status':False,'code':code,'data':code},W.SnapshotError),
+            ('find',{'mobile':PHONE},{'status':False,'code':code,'data':code},W.AccessStopped)]:
+            query=W.MemberQuery({});query.token='fixture'
+            response=SimpleNamespace(status=200,headers={},body=AsyncMock(return_value=json.dumps(body).encode()),dispose=AsyncMock())
+            query.context=SimpleNamespace(get=AsyncMock(return_value=response))
+            with self.subTest(kind=kind),self.assertRaises(expected):
+                await query.request(kind,params)
+            response.dispose.assert_awaited_once()
+
+    async def test_invalid_cards_fail_before_historical_report_reads(self):
+        item=source();item['cards'][0]['money']='-1'
+        query=W.MemberQuery({'stores':STORES})
+        query.request=AsyncMock(side_effect=[[{'id':'10','user_id':'1'}],item['profile'],item['summary'],item['cards'],item['orders']])
+        query.historical_orders=AsyncMock()
+        with self.assertRaises(W.SnapshotError):
+            await query.collect(PHONE)
+        query.historical_orders.assert_not_awaited()
+
+
+class PartialHistoryTests(unittest.TestCase):
+    def test_invalid_row_does_not_hide_valid_recent_and_historical_rows(self):
+        data=source();invalid=dict(data['orders'][0],order_id=21,status_str='改单')
+        data['orders'].append(invalid);data.update(historyAttempted=True,historyOrders=[])
+        result=W.snapshot(PHONE,[data],STORES)
+        self.assertEqual(len(result['orders']),1)
+        self.assertTrue(result['ordersPartial']);self.assertFalse(result['ordersComplete'])
+        self.assertEqual(result['historyError'],'SOURCE_ORDER_STATUS_UNKNOWN')
+
+    def test_conflicting_receipts_are_all_quarantined_not_last_write_wins(self):
+        for conflict in ('source-key','receipt'):
+            data=source();row=dict(data['orders'][0],total_fee='9.50')
+            if conflict=='receipt':row['order_id']=21
+            data.update(historyAttempted=True,historyOrders=[row,data['orders'][0]])
+            result=W.snapshot(PHONE,[data],STORES)
+            with self.subTest(conflict=conflict):
+                self.assertEqual(result['orders'],[]);self.assertFalse(result['ordersPartial'])
+                self.assertEqual(result['historyError'],'SOURCE_ORDER_CONFLICT')
+
+    def test_invalid_history_container_preserves_verified_recent_rows(self):
+        data=source();data.update(historyAttempted=True,historyOrders=None)
+        result=W.snapshot(PHONE,[data],STORES)
+        self.assertEqual(len(result['orders']),1)
+        self.assertTrue(result['ordersPartial']);self.assertEqual(result['historyError'],'SOURCE_ORDERS_INCOMPLETE')
 
 
 if __name__ == '__main__':
