@@ -8,7 +8,7 @@ import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
 import static com.yuwatang.reservation.Data.*;
 
-/** Mini program: event content by scene code, plus check-in for a signed-in WeChat customer. */
+/** Event content by scene code, plus check-in from the standalone H5 page or a signed-in mini program customer. */
 @RestController @RequestMapping("/api")
 class LotteryApi {
     final AuthService auth; final LotteryService lottery; final Data d;
@@ -21,6 +21,28 @@ class LotteryApi {
         return ResponseEntity.ok().contentType(MediaType.parseMediaType(str(row, "mime")))
             .cacheControl(CacheControl.maxAge(1, TimeUnit.HOURS).cachePrivate()).body(Base64.getDecoder().decode(str(row, "contentBase64")));
     }
+    // ---------- Standalone H5 page. Outside /api/me so the mini program's launch mode does not close event check-in. ----------
+    @PostMapping("/lottery/{scene}/session") Map<String,Object> webSession(@PathVariable String scene) {
+        lottery.eventByScene(scene);
+        return auth.lotterySession();
+    }
+    @GetMapping("/lottery/{scene}/mine") Map<String,Object> webMine(HttpServletRequest request, @PathVariable String scene) {
+        return lottery.mine(scene, auth.lotteryGuest(request));
+    }
+    @GetMapping("/lottery/{scene}/people") Map<String,Object> webPeople(HttpServletRequest request, @PathVariable String scene,
+            @RequestParam(defaultValue = "") String dept, @RequestParam(defaultValue = "") String q) {
+        auth.lotteryGuest(request);
+        return lottery.find(scene, dept, q);
+    }
+    /** The page has no account to match against, so the guest always picks a listed person. */
+    @PostMapping("/lottery/{scene}/sign") Map<String,Object> webSign(HttpServletRequest request, @PathVariable String scene, @RequestBody Map<String,Object> input) {
+        return lottery.customerSign(scene, auth.lotteryGuest(request), text(input, "participantId", 1, 64));
+    }
+    @PostMapping("/lottery/{scene}/register") Map<String,Object> webRegister(HttpServletRequest request, @PathVariable String scene, @RequestBody Map<String,Object> input) {
+        return lottery.register(scene, auth.lotteryGuest(request), input);
+    }
+
+    // ---------- Mini program ----------
     @GetMapping("/me/lottery/{scene}") Map<String,Object> mine(HttpServletRequest request, @PathVariable String scene) {
         return lottery.mine(scene, auth.customer(request));
     }
