@@ -579,10 +579,10 @@ class LotteryService {
         if (found.isEmpty()) throw error(404, "名单中没有找到该人员，请重新选择。");
         var person = found.get(0);
         if (customer.equals(str(person, "customerId"))) return mine(scene, customer);
-        if (d.count("SELECT COUNT(*) FROM lottery_participant WHERE event_id=? AND customer_id=?", id, customer) > 0) throw error(409, "您的微信已签到，每个微信只能为一人签到。");
+        if (d.count("SELECT COUNT(*) FROM lottery_participant WHERE event_id=? AND customer_id=?", id, customer) > 0) throw error(409, customer.startsWith("h5-") ? "这部手机已签到，每部手机只能为一人签到。" : "您的微信已签到，每个微信只能为一人签到。");
         if (person.get("signedAt") != null) {
             // A person signed in at the desk may link their own WeChat later; a linked one cannot be taken over.
-            if (!str(person, "customerId").isEmpty()) throw error(409, "这个名字已由其他微信签到，请联系现场工作人员。");
+            if (!str(person, "customerId").isEmpty()) throw error(409, "这个名字已由其他人签到，请联系现场工作人员。");
             d.update("UPDATE lottery_participant SET customer_id=? WHERE id=?", customer, participantId);
         } else sign(id, participantId, customer, "SCAN");
         d.update("DELETE FROM lottery_walkin WHERE event_id=? AND customer_id=? AND status='PENDING'", id, customer);

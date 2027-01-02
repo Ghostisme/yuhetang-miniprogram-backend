@@ -110,6 +110,32 @@ class LotteryIntegrationTest {
         assertEquals("员工2",d.object(call(get(path),c,null,200).get("person")).get("name"));
         assertEquals(3,integer(call(get("/api/lottery/"+scene),null,null,200),"signed",0));raw(get("/api/lottery/unknown"),null,null,404);
     }
+    @Test void webPageChecksInWithoutWechatAndOpensNothingElse()throws Exception{
+        var state=load(3);String zero=personId(state,"员工0"),one=personId(state,"员工1"),path="/api/lottery/"+scene;
+        raw(post("/api/lottery/unknown/session"),null,null,404);raw(get(path+"/mine"),null,null,401);raw(get(path+"/mine"),customer("wx"),null,401);raw(get(path+"/mine"),hq,null,401);
+        String a=str(call(post(path+"/session"),null,null,200),"token"),b=str(call(post(path+"/session"),null,null,200),"token"),c=str(call(post(path+"/session"),null,null,200),"token");
+        raw(post(path+"/sign"),a,Map.of("participantId",zero),409);open(true);
+        assertNull(call(get(path+"/mine"),a,null,200).get("person"));assertEquals(3,rows(call(get(path+"/people").param("dept","测试店"),a,null,200),"items").size());
+        raw(post(path+"/sign"),a,Map.of(),400);
+        int identities=d.count("SELECT COUNT(*) FROM customer_identity");
+        // Check-in stays open while the mini program itself is under construction.
+        var mode=new LinkedHashMap<String,Object>(LaunchMode.defaults());mode.put("enabled",true);
+        d.update("DELETE FROM app_setting WHERE setting_key=?",LaunchMode.KEY);d.update("INSERT INTO app_setting VALUES(?,?)",LaunchMode.KEY,d.stringify(mode));
+        try{
+            raw(post("/api/me/lottery/"+scene+"/sign"),customer("wx"),Map.of("participantId",zero),423);
+            assertEquals("员工0",d.object(call(post(path+"/sign"),a,Map.of("participantId",zero),200).get("person")).get("name"));
+        }finally{d.update("DELETE FROM app_setting WHERE setting_key=?",LaunchMode.KEY);}
+        call(post(path+"/sign"),a,Map.of("participantId",zero),200);
+        assertEquals("这部手机已签到，每部手机只能为一人签到。",call(post(path+"/sign"),a,Map.of("participantId",one),409).get("message"));
+        raw(post(path+"/sign"),b,Map.of("participantId",zero),409);
+        assertTrue(bool(call(post(path+"/register"),b,Map.of("name","临时嘉宾","dept","来宾"),200),"walkin"));
+        var walkin=rows(call(get(BASE+"/"+id),hq,null,200),"walkins").get(0);
+        call(put(BASE+"/"+id+"/walkins/"+walkin.get("id")),hq,Map.of("participantId",one),200);
+        assertEquals("员工1",d.object(call(get(path+"/mine"),b,null,200).get("person")).get("name"));
+        draw(hq,prizeId(state,"p1"),"web-draw",200);assertEquals(1,rows(call(get(path+"/mine"),a,null,200),"wins").size());
+        raw(get("/api/me/appointments"),c,null,401);raw(get("/api/me/lottery/"+scene),c,null,401);raw(get(BASE),c,null,401);
+        assertEquals(identities,d.count("SELECT COUNT(*) FROM customer_identity"),"web check-in must not create customers");
+    }
     @Test void importPreservesSignInAndProbabilityAndRejectsInvalidRules()throws Exception{
         var state=call(post(BASE+"/"+id+"/import"),hq,Map.of("participants",List.of(person("员工甲","weight",30,"avatar",PIXEL),person("员工乙")),"prizes",List.of(prize("p1",1,1))),200);
         String first=personId(state,"员工甲");call(put(BASE+"/"+id+"/participants/"+first+"/sign"),hq,Map.of("signed",true),200);
